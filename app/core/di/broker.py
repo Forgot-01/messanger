@@ -15,7 +15,7 @@ class BrokerProvider(Provider):
             consumer=AIOKafkaConsumer(
                 bootstrap_servers=app_config.BROKER_URL,
                 metadata_max_age_ms=30000,
-                group_id=app_config.GROUP_ID
+                group_id=app_config.CLIENT_ID
             ),
             producer=AIOKafkaProducer(bootstrap_servers=app_config.BROKER_URL)
         )

@@ -17,6 +17,16 @@ class ApplicationError(Exception):
 
 
 @dataclass(kw_only=True)
+class MetricPathError(ApplicationError):
+    code: str = "INTERNAL_EXCEPTION"
+    status: int = 503
+
+    @property
+    def message(self) -> str:
+        return "PROMETHEUS_MULTIPROC_DIR is non env"
+
+
+@dataclass(kw_only=True)
 class NotHandlerRegisterError(ApplicationError):
     classes: list[str]
     code: str = "INTERNAL_EXCEPTION"

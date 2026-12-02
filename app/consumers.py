@@ -1,16 +1,17 @@
 import asyncio
 import contextlib
 import logging
+import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 import structlog
 from dishka_faststream import FastStreamProvider, setup_dishka
 from faststream import ContextRepo
-from faststream.asgi import AsgiFastStream
+from faststream.asgi import AsgiFastStream, AsgiResponse, get
 from faststream.kafka import KafkaBroker
 from faststream.kafka.prometheus import KafkaPrometheusMiddleware
-from prometheus_client import CollectorRegistry, make_asgi_app
+from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest, multiprocess
 
 from app.auth.consumers import user as auth_user
 from app.chats.consumers import blocks, contacts, delivery, privacy, profiles
@@ -20,6 +21,7 @@ from app.chats.tasks.coalescer import run_reaction_coalescer
 from app.chats.tasks.read_coalescer import run_read_receipt_coalescer
 from app.core.configs.app import app_config
 from app.core.di.container import create_container
+from app.core.exceptions import MetricPathError
 from app.core.log.init import configure_logging
 from app.core.message_brokers.base import BaseMessageBroker
 from app.notifications.consumers import chat_offline_delivery
@@ -72,15 +74,32 @@ def setup_router(broker: KafkaBroker) -> None:
     broker.include_router(chat_offline_delivery.router)
 
 
+@get
+async def metrics(scope) -> AsgiResponse: # noqa: ARG001
+    path = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+
+    if path is None:
+        raise MetricPathError
+
+    registry = CollectorRegistry()
+    multiprocess.MultiProcessCollector(registry, path=path)
+
+    return AsgiResponse(
+        generate_latest(registry),
+        status_code=200,
+        headers={"Content-Type": CONTENT_TYPE_LATEST},
+    )
+
+
 def init_app() -> AsgiFastStream:
     configure_logging()
     registry = CollectorRegistry()
     log = structlog.get_logger("main")
     broker = KafkaBroker(
         app_config.BROKER_URL,
-        client_id=app_config.GROUP_ID,
+        client_id=app_config.CLIENT_ID,
         middlewares=(
-            KafkaPrometheusMiddleware(registry=registry),
+            KafkaPrometheusMiddleware(registry=registry, app_name="main"),
         ),
         logger=log
     )
@@ -88,7 +107,7 @@ def init_app() -> AsgiFastStream:
         broker,
         lifespan=lifespan,
         asgi_routes=[
-            ("/metrics", make_asgi_app(registry)),
+            ("/metrics", metrics),
         ],
         logger=log
     )
