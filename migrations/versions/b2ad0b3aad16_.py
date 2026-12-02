@@ -1,8 +1,8 @@
 """empty message
 
-Revision ID: 7d534eee87a3
+Revision ID: b2ad0b3aad16
 Revises: 
-Create Date: 2026-11-24 23:49:05.331573
+Create Date: 2026-11-27 13:41:29.756116
 
 """
 from typing import Sequence, Union
@@ -11,8 +11,10 @@ from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
+from app.chats.models.message import MessageBlocksType
+
 # revision identifiers, used by Alembic.
-revision: str = '7d534eee87a3'
+revision: str = 'b2ad0b3aad16'
 down_revision: Union[str, None] = None
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
@@ -73,7 +75,7 @@ def upgrade() -> None:
     op.create_table('chats',
     sa.Column('id', sa.UUID(), nullable=False),
     sa.Column('seq_counter', sa.BigInteger(), nullable=False),
-    sa.Column('type', sa.Enum('DIRECT', 'GROUP', 'SUPERGROUP', 'CHANNEL', name='chattype'), nullable=False),
+    sa.Column('type', sa.Enum('FAVORITES', 'DIRECT', 'GROUP', 'SUPERGROUP', 'CHANNEL', name='chattype'), nullable=False),
     sa.Column('name', sa.String(length=256), nullable=True),
     sa.Column('description', sa.String(length=1024), nullable=True),
     sa.Column('username', sa.String(length=32), nullable=True),
@@ -302,6 +304,7 @@ def upgrade() -> None:
     sa.Column('author_id', sa.BigInteger(), nullable=True),
     sa.Column('type', sa.Enum('TEXT', 'IMAGE', 'FILE', 'SYSTEM', 'REPLY', 'FORWARD', 'VOICE', 'VIDEO_NOTE', name='messagetype'), nullable=False),
     sa.Column('content', sa.String(length=4096), nullable=True),
+    sa.Column('blocks', MessageBlocksType(astext_type=sa.Text()), nullable=False),
     sa.Column('reply_to_id', sa.UUID(), nullable=True),
     sa.Column('forwarded_from_chat_id', sa.UUID(), nullable=True),
     sa.Column('forwarded_from_message_id', sa.UUID(), nullable=True),
