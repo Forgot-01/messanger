@@ -44,7 +44,6 @@ services:
       retries: 5
       start_period: 30s
 
-
   consumers:
     <<: *app-base
     container_name: consumers
@@ -62,15 +61,6 @@ services:
         condition: service_healthy
       db:
         condition: service_healthy
-    environment:
-      PROMETHEUS_MULTIPROC_DIR: /prometheus
-    volumes:
-    - prometheus_data:/prometheus
-    deploy:
-      resources:
-        limits:
-          cpus: "1"
-          memory: 512M
 
   queue_worker:
     <<: *app-base
@@ -81,11 +71,6 @@ services:
         condition: service_healthy
       db:
         condition: service_healthy
-    deploy:
-      resources:
-        limits:
-          cpus: "1"
-          memory: 1G
 
   scheduler:
     <<: *app-base
@@ -96,11 +81,6 @@ services:
         condition: service_healthy
       db:
         condition: service_healthy
-    deploy:
-      resources:
-        limits:
-          cpus: "0.5"
-          memory: 256M
 
   migrations:
     <<: *app-base
@@ -144,11 +124,7 @@ services:
     restart: unless-stopped
     networks:
       - app-network
-    deploy:
-      resources:
-        limits:
-          cpus: "1"
-          memory: 1G
+
 
   seaweedfs_admin:
     image: chrislusf/seaweedfs:4.46
@@ -177,11 +153,6 @@ services:
     restart: unless-stopped
     networks:
       - app-network
-    deploy:
-      resources:
-        limits:
-          cpus: "0.5"
-          memory: 256M
 
   db:
     image: postgres:18.3
@@ -205,11 +176,6 @@ services:
     restart: unless-stopped
     networks:
       - app-network
-    deploy:
-      resources:
-        limits:
-          cpus: "2"
-          memory: 2G
 
   redis:
     image: valkey/valkey:8.1-alpine
@@ -234,11 +200,6 @@ services:
     restart: unless-stopped
     networks:
       - app-network
-    deploy:
-      resources:
-        limits:
-          cpus: "1"
-          memory: 2200M
 
   kafka:
     image: confluentinc/cp-kafka:8.2.0
@@ -270,11 +231,6 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-    deploy:
-      resources:
-        limits:
-          cpus: "2"
-          memory: 2G
     networks:
       - app-network
 
