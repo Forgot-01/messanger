@@ -76,6 +76,7 @@ services:
       - ./monitoring/vector/vector.toml:/etc/vector/vector.toml:ro
     networks:
       - app-network
+    command: ["--config", "/etc/vector/vector.toml"]
     logging:
       driver: "json-file"
       options:
