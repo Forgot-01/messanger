@@ -2,6 +2,10 @@
 type = "docker_logs"
 docker_host = "/var/run/docker.sock"
 include_containers = ["app", "db", "redis", "queue_worker", "scheduler", "consumers", "kafka"]
+exclude_containers = [
+  "kafka-ui",
+  "kafka-exporter"
+]
 
 [transforms.json]
 type = "remap"
