@@ -2,6 +2,7 @@ import pytest
 from dishka import AsyncContainer
 
 from app.auth.commands.users.register import RegisterCommand, RegisterCommandHandler
+from app.auth.config import auth_config
 from app.auth.dtos.user import UserDTO
 from app.auth.exceptions import DuplicateUserError, InvalidUsernameError, PasswordMismatchError
 from app.auth.models.role_permission import RolesEnum
@@ -36,7 +37,7 @@ class TestRegisterCommand:
         assert user.email == "base@gmail.com"
         assert len(user.roles) == 1
         assert user.roles[0].name == RolesEnum.STANDARD_USER.value.name
-        assert user.is_active
+        assert user.is_active == auth_config.USER_IS_ACTIVE
         assert user.is_verified is False
 
     async def test_errors(

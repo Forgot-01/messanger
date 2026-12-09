@@ -13,6 +13,7 @@ from app.auth.exceptions import (
     OAuthInactiveError,
     OAuthProviderUnavailableError,
     OAuthStateNotFoundError,
+    UserInactiveError,
 )
 from app.auth.models.oauth import OAuthAccount, OAuthProviderEnum
 from app.auth.models.role_permission import RolesEnum
@@ -132,6 +133,9 @@ class ProcessOAuthCallbackCommandHandler(BaseCommandHandler[ProcessOAuthCallback
                     user_id=user_id
                 )
                 await self.oauth_repository.create(oauth_account)
+
+            if not user.can_login():
+                raise UserInactiveError
 
             device, session = await self.session_manager.get_or_create_session(
                 user_id=user_id, did=oauth_info.device.device_id, device_name=oauth_info.device.device_name,

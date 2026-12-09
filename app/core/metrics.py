@@ -1,3 +1,5 @@
+from enum import StrEnum
+
 from prometheus_client import Counter, Gauge, Histogram
 
 WS_ACTIVE_CONNECTIONS = Gauge(
@@ -44,9 +46,9 @@ WS_DELIVERY_LATENCY = Histogram(
     buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
 )
 
-
-EVICTION_REASON_CONNECTION_LIMIT = "connection_limit"
-EVICTION_REASON_SLOW_CONSUMER = "slow_consumer"
-EVICTION_REASON_HEARTBEAT_TIMEOUT = "heartbeat_timeout"
-EVICTION_REASON_SHUTDOWN = "shutdown"
-EVICTION_REASON_CLIENT = "client"
+class EvictionReasonEnum(StrEnum):
+    EVICTION_REASON_CONNECTION_LIMIT = "connection_limit"
+    EVICTION_REASON_SLOW_CONSUMER = "slow_consumer"
+    EVICTION_REASON_HEARTBEAT_TIMEOUT = "heartbeat_timeout"
+    EVICTION_REASON_SHUTDOWN = "shutdown"
+    EVICTION_REASON_CLIENT = "client"

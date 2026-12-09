@@ -1,3 +1,5 @@
+from datetime import datetime
+
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -46,6 +48,8 @@ def create_user(
         username: str = "standartser",
         password: str = "TestPass123!",
         is_verified: bool = False,
+        is_active: bool = True,
+        deleted_at: datetime | None = None,
         role_name: str = "user",
         permission_names: set[str] | None=None
     ) -> User:
@@ -60,6 +64,9 @@ def create_user(
             permissions=permissions
         )
 
+        user.is_active = is_active
+        user.deleted_at = deleted_at
+
         await user_repository.create(user)
         await db_session.commit()
 
@@ -67,6 +74,53 @@ def create_user(
 
     return _create
 
+@pytest.fixture
+def update_user(
+    db_session,
+    hash_service,
+    user_repository,
+    role_repository,
+    permission_repository
+):
+    async def _update(
+        user: User,
+        email: str | None = None,
+        username: str | None = None,
+        password: str | None = None,
+        is_verified: bool | None = None,
+        is_active: bool | None = None,
+        role_name: str | None = None,
+        permission_names: set[str] | None=None
+    ):
+        if email is not None:
+            user.email = email
+
+        if username is not None:
+            user.username = username
+
+        if password is not None:
+            user.password_hash = await hash_service.hash_password(password)
+
+        if is_verified is not None:
+            user.is_verified = is_verified
+
+        if is_active is not None:
+            user.is_active = is_active
+
+        if role_name is not None:
+            role = await _require_role(role_repository, role_name)
+            user.add_role(role)
+
+        if permission_names is not None:
+            permissions = await _require_permission(permission_repository, permission_names)
+            for p in permissions:
+                user.add_permission(p)
+
+        await user_repository.create(user)
+        await db_session.commit()
+
+        return user
+    return _update
 
 @pytest.fixture
 def auth_headers(create_access_token):

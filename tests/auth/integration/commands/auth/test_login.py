@@ -1,3 +1,4 @@
+from datetime import datetime
 from uuid import UUID, uuid4
 
 import pytest
@@ -125,5 +126,45 @@ class TestLoginAuthCommand:
                 create_login_command(
                     username=username,
                     password=password,
+                )
+            )
+
+    async def test_login_deleted_user(
+        self,
+        handler,
+        create_user,
+    ) -> None:
+        await create_user(
+            email="base@gmail.com",
+            username="forgot",
+            password="Test12345!",
+            deleted_at=datetime(year=2000, month=1, day=1)
+        )
+
+        with pytest.raises(WrongLoginDataError):
+            await handler.handle(
+                create_login_command(
+                    username="forgot",
+                    password="Test12345!",
+                )
+            )
+
+    async def test_login_inactive_user(
+        self,
+        handler,
+        create_user,
+    ) -> None:
+        await create_user(
+            email="base@gmail.com",
+            username="forgot",
+            password="Test12345!",
+            is_active=False
+        )
+
+        with pytest.raises(WrongLoginDataError):
+            await handler.handle(
+                create_login_command(
+                    username="forgot",
+                    password="Test12345!",
                 )
             )

@@ -133,7 +133,7 @@ class User(BaseModel, DateMixin, SoftDeleteMixin):
             username=username,
             password_hash=password_hash,
             roles=roles,
-            is_active=True,
+            is_active=auth_config.USER_IS_ACTIVE,
             is_verified=is_verified,
             permissions=permissions or set(),
             sessions=[],
@@ -151,7 +151,7 @@ class User(BaseModel, DateMixin, SoftDeleteMixin):
     def create_oauth(cls, email: str, username: str, roles: set[Role]) -> User:
         return User.create(
             email, username=username, password_hash=None,
-            roles=roles, is_verified=True
+            roles=roles, is_verified=True,
         )
 
     def delete(self) -> None:
@@ -233,6 +233,14 @@ class User(BaseModel, DateMixin, SoftDeleteMixin):
             )
         )
 
+    def can_login(self) -> bool:
+        return self.is_active and not self.is_deleted
+
+    def activate(self) -> None:
+        self.is_active = True
+
+    def deactivate(self) -> None:
+        self.is_active = False
+
     def has_permission(self, permission: Permission) -> bool:
         return any(role.has_permission(permission) for role in self.roles) or permission in self.permissions
-

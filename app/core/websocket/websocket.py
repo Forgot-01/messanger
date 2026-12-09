@@ -10,7 +10,7 @@ from fastapi import WebSocket
 from starlette.websockets import WebSocketState
 
 from app.core.configs.app import app_config
-from app.core.metrics import EVICTION_REASON_HEARTBEAT_TIMEOUT, WS_CONNECTION_EVICTIONS
+from app.core.metrics import WS_CONNECTION_EVICTIONS, EvictionReasonEnum
 from app.core.utils import now_utc
 
 
@@ -95,7 +95,7 @@ class WSConnection:
                 if idle > app_config.WS_HEARTBEAT_TIMEOUT:
                     WS_CONNECTION_EVICTIONS.labels(
                         gateway_id=self.gateway_id,
-                        reason=EVICTION_REASON_HEARTBEAT_TIMEOUT,
+                        reason=EvictionReasonEnum.EVICTION_REASON_HEARTBEAT_TIMEOUT,
                     ).inc()
                     await self.close(code=1001, reason="heartbeat timeout")
                     return

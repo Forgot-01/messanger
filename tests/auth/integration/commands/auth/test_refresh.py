@@ -5,7 +5,7 @@ import pytest
 from dishka import AsyncContainer
 
 from app.auth.commands.auth.refresh_token import RefreshTokenCommand, RefreshTokenCommandHandler
-from app.auth.exceptions import NotFoundOrInactiveSessionError, TokenInBlacklistError
+from app.auth.exceptions import NotFoundOrInactiveSessionError, TokenInBlacklistError, UserInactiveError
 from app.core.services.auth.exceptions import InvalidTokenError
 
 
@@ -130,4 +130,19 @@ class TestRefreshTokenAuthCommand:
         with pytest.raises(InvalidTokenError):
             await handler.handle(
                 RefreshTokenCommand(refresh_token=refresh_invalid_token, ip_address="127.0.0.1")
+            )
+
+    async def test_refresh_inactive_user(
+        self,
+        handler,
+        get_user_and_token_group,
+        update_user
+    ) -> None:
+        user, token_group = await get_user_and_token_group(role_name="user")
+
+        await update_user(user, is_active=False)
+
+        with pytest.raises(UserInactiveError):
+            await handler.handle(
+                RefreshTokenCommand(refresh_token=token_group.refresh_token, ip_address="127.0.0.1")
             )

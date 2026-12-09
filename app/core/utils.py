@@ -2,6 +2,7 @@ import re
 import time
 from datetime import UTC, datetime
 
+
 LINK_PATTERN = re.compile(r"(?:https?://|www\.)[^\s<>\"']", re.IGNORECASE)
 
 

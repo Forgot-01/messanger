@@ -13,9 +13,6 @@ from redis.exceptions import ResponseError
 
 from app.core.configs.app import app_config
 from app.core.metrics import (
-    EVICTION_REASON_CONNECTION_LIMIT,
-    EVICTION_REASON_SHUTDOWN,
-    EVICTION_REASON_SLOW_CONSUMER,
     WS_ACTIVE_CONNECTIONS,
     WS_ACTIVE_SUBSCRIPTIONS,
     WS_CONNECTION_EVICTIONS,
@@ -23,6 +20,7 @@ from app.core.metrics import (
     WS_GATEWAY_STREAM_CLAIMED,
     WS_GATEWAY_STREAM_LENGTH,
     WS_GATEWAY_STREAM_PENDING,
+    EvictionReasonEnum,
 )
 from app.core.utils import now_utc
 from app.core.websocket.dtos import DeliveryDTO
@@ -89,7 +87,7 @@ class ConnectionManager:
 
         for conn in conns:
             WS_CONNECTION_EVICTIONS.labels(
-                gateway_id=self.gateway_id, reason=EVICTION_REASON_SHUTDOWN
+                gateway_id=self.gateway_id, reason=EvictionReasonEnum.EVICTION_REASON_SHUTDOWN
             ).inc()
             await self.unregister(conn, close_code=1001, close_reason="server shutdown")
 
@@ -138,7 +136,7 @@ class ConnectionManager:
             if stale.connection_id == conn.connection_id:
                 continue
             WS_CONNECTION_EVICTIONS.labels(
-                gateway_id=self.gateway_id, reason=EVICTION_REASON_CONNECTION_LIMIT
+                gateway_id=self.gateway_id, reason=EvictionReasonEnum.EVICTION_REASON_CONNECTION_LIMIT
             ).inc()
             asyncio.create_task(
                 self.unregister(stale, close_code=1012, close_reason="connection limit exceeded"),
@@ -263,7 +261,7 @@ class ConnectionManager:
             return
 
         WS_CONNECTION_EVICTIONS.labels(
-            gateway_id=self.gateway_id, reason=EVICTION_REASON_SLOW_CONSUMER
+            gateway_id=self.gateway_id, reason=EvictionReasonEnum.EVICTION_REASON_SLOW_CONSUMER
         ).inc()
         logger.warning(
             "Dropping slow WebSocket consumer",

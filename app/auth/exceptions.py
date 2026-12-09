@@ -350,3 +350,18 @@ class NoEmailOAuthError(ApplicationError):
     @property
     def detail(self) -> dict[str, Any]:
         return {"provider": self.provider}
+
+
+@dataclass(kw_only=True)
+class UserInactiveError(ApplicationError):
+    code: str = "USER_INACTIVE"
+    status: int = 403
+
+    @property
+    def message(self) -> str:
+        return "User is inactive"
+
+    @property
+    def detail(self) -> dict[str, Any]:
+        return {}
+
