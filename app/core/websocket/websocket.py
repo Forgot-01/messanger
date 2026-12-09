@@ -83,7 +83,7 @@ class WSConnection:
     async def _heartbeat_loop(self) -> None:
         try:
             while (
-                not self.is_active
+                self.is_active
                 and self.websocket.application_state == WebSocketState.CONNECTED
             ):
                 await asyncio.sleep(app_config.WS_HEARTBEAT_INTERVAL)
