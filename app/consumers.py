@@ -109,7 +109,7 @@ def init_app() -> AsgiFastStream:
         asgi_routes=[
             ("/metrics", metrics),
         ],
-        logger=log
+        logger=None
     )
 
     setup_router(broker)

@@ -6,7 +6,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dtos.tokens import TokenGroup
 from app.auth.dtos.user import AuthUserJWTData
-from app.auth.exceptions import NotFoundOrInactiveSessionError, NotFoundUserError, TokenInBlacklistError, UserInactiveError
+from app.auth.exceptions import (
+    NotFoundOrInactiveSessionError,
+    NotFoundUserError,
+    TokenInBlacklistError,
+    UserInactiveError,
+)
 from app.auth.repositories.session import SessionRepository
 from app.auth.repositories.user import UserRepository
 from app.auth.services.jwt import AuthJWTManager
