@@ -1,8 +1,8 @@
 ﻿# API Documentation — messanger
 
-> Сверено с исходным кодом на `main` (2026-08-14). Основной референс для написания клиента (роуты, Pydantic-схемы, DTO, exception-классы, конфиги).
+> Сверено с исходным кодом на `main` (`5ad52fe`, 2026-12-11). Лимиты и сроки действия указаны по значениям по умолчанию в коде. Настройки стенда могут их переопределять.
 
-Типы даны в псевдо-TypeScript (`interface`, `X | null`, `"a" | "b"` для enum) — однозначно транслируется в Dart-модели. Все пути — от `API_V1_STR = /api/v1`, кроме `/health` и `/metrics`, у которых префикса нет. Раздел 0 — чек-лист неочевидного поведения, стоит прочитать первым.
+Типы даны в псевдо-TypeScript (`interface`, `X | null`, `"a" | "b"` для enum) — однозначно транслируется в Dart-модели. Все пути — от `API_V1_STR = /api/v1`, кроме служебных путей, перечисленных в 1.1. Раздел 0 — чек-лист неочевидного поведения, стоит прочитать первым.
 
 ---
 
@@ -23,35 +23,34 @@
 
 ## 0. КРИТИЧНО: неочевидное поведение API
 
-Это самое важное в документе. Если ИИ-агент прочитает только этот раздел, он всё равно избежит большинства багов.
-
 | # | Что нужно знать |
 |---|---|
-| 1 | **Слэш в конце пути обязателен.** `redirect_slashes=False` в FastAPI-приложении (`app/main.py`). **Абсолютно все** пути требуют слэш в конце (`/auth/login/`, `/chats/`, `/profiles/{id}/`...). Запрос без слэша → `404 Not Found`, редиректа не будет. |
+| 1 | **Точный путь важен.** Все маршруты `/api/v1` заканчиваются на `/`. У служебных путей свой формат (см. 1.1). `redirect_slashes=False`, поэтому `/api/v1/chats` вернёт `404`. |
 | 2 | **Формат ошибки — вложенный конверт**: `{ "error": { "code", "message", "detail" }, "status": number, "request_id": "uuid", "timestamp": number }`. См. раздел 2. |
-| 3 | **Пагинация списков.** Обычный `PageResult<T>` (профили, проекты, позиции, заявки, роли, права, сессии, пользователи, уведомления) отдаёт только 4 поля: `items, total, page, page_size`. `has_next`/`total_pages` — Python `@property`, они не сериализуются и их нужно считать на клиенте: `total_pages = ceil(total / page_size)`, `has_next = page < total_pages`. Исключение — чат-эндпоинты со своей курсорной пагинацией (`ListChats`, `MessagesDTO`, `ListMembers`), у них `has_next` — реальное поле. |
-| 4 | **`POST /auth/login/`** использует `OAuth2PasswordRequestForm` → тело запроса **`application/x-www-form-urlencoded`**, поля называются `username` и `password` (не `email`!). JSON туда слать нельзя, FastAPI вернёт 422. |
+| 3 | **Пагинация списков.** Обычный `PageResult<T>` (профили и их фото, роли, права, административные списки сессий и пользователей, уведомления) отдаёт только 4 поля: `items, total, page, page_size`. `has_next`/`total_pages` — Python `@property`, они не сериализуются и их нужно считать на клиенте: `total_pages = ceil(total / page_size)`, `has_next = page < total_pages`. Исключение — чат-эндпоинты со своей курсорной пагинацией (`ListChats`, `MessagesDTO`, `ListMembers`), у них `has_next` — реальное поле. |
+| 4 | **`POST /auth/login/`** принимает `application/x-www-form-urlencoded` с полями `username` и `password`. В `username` можно передать логин или email. Передавайте стабильный `device_id`, чтобы вход с другого устройства создавал отдельную сессию (см. 3.3). |
 | 5 | **Refresh-токен** никогда не приходит и не уходит в JSON. Сервер кладёт его в **HttpOnly-cookie** `refresh_token` (`Secure=true`, `SameSite=strict`, `Path=/`). `POST /auth/refresh/` читает его из cookie автоматически. Подробности и последствия для мобильного/веб-клиента — в разделе 9. |
 | 6 | **Время жизни access-токена** — `ACCESS_TOKEN_EXPIRE_MINUTES = 5`. Клиенту обязателен агрессивный proactive-refresh или retry-on-401 механизм. Refresh-токен живёт 60 дней. |
+| 7 | **«Избранное»** создаётся через `POST /chats/` с `chat_type: "favorites"` и пустым `member_ids`. Создатель — единственный участник. Для обновления данных используйте REST или догрузку истории (см. 5.1). |
 | 8 | **`POST /profiles/` не существует.** Профиль заводит бэкенд, консьюмер модуля `profiles` по событию `auth.user.verified` — то есть в момент подтверждения почты (у OAuth-пользователей сразу при первом входе). Доставка асинхронная, поэтому сразу после верификации `GET /profiles/{id}/` может успеть ответить `404 NOT_FOUND_PROFILE`. `GET /profiles/my/` на такой случай создаёт профиль сам и всегда отвечает `200`. |
 | 9 | **Аватар профиля**: `avatars: { "32"\|"64"\|"256"\|"512": { "jpg": url, "webp": url } }` — 4 размера × 2 формата на размер, столько же у аватара группы/канала. Бакет аватаров **приватный**: это presigned-ссылки с TTL `300` сек, как у вложений чата. Их нельзя складывать в свою БД и переиспользовать позже — после истечения они отдают `403`, нужен повторный запрос профиля. См. раздел 4.5. |
-| 10 | **Загрузка аватара — presigned PUT**, тем же механизмом, что и вложения чата (раздел 6.5), но валидация типа/размера файла происходит **асинхронно**, уже после подтверждения загрузки — `POST /profiles/avatar/upload_complete/` всегда отвечает `200 OK`, даже если файл в итоге окажется невалидным и аватар не обновится. См. раздел 4.5. |
-| 11 | Раздела "realtime" (`/chats/realtime/presence/`, `/chats/realtime/ws/status/`) в коде нет. Presence отдаётся через `GET /chats/{chat_id}/members/?include_presence=true` и через WS. |
-| 12 | **WebSocket-протокол** — полноценный протокол с 5 командами клиента (`subscribe`, `unsubscribe`, `resume`, `typing`, `ping`/`pong`) и ~21 типом server-push событий (`new_message`, `message_edited`, `message_deleted`, `messages_read`, `message_pinned`, `message_unpinned`, `typing_start`, `typing_stop`, `member_joined`, `member_left`, `member_kick`, `member_banned`, `join_request_created`, `join_request_approved`, `join_request_declined`, `join_request_cancelled`, `chat_created`, `chat_updated`, `attachment_success`, `chat_deleted`, `reaction_update`, плюс служебные `ws.ready/subscribed/unsubscribed/history/pong/ping/error`). В `payload` каждого доменного события лежит дельта `event` (поля конкретного типа: `reader_id`, `target_user_id`, `deleted_by`, ...) и `event_id` для дедупликации — доставка at-least-once. Полный `MessageDTO` приходит только в `new_message`/`message_edited`. Полностью расписан в разделе 7. |
-| 13 | **Роли проекта** — реальные сид-роли: `owner(id=1)`, `maintainer(id=2)`, `developer(id=4, id=3 не существует)`, `user(id=5)`, с непустой картой прав. См. раздел 8. |
-| 14 | **429 Too Many Requests** не проходит через `ApplicationError` — это обычный FastAPI `HTTPException`, отдаётся как `{"detail": "Too Many Requests"}`, без `error/status/request_id/timestamp`. Обрабатывать нужно отдельной веткой по HTTP-статусу 429. |
-| 15 | **`GET /users/me/`** возвращает облегчённый `UserResponse`: только `{id, username, email}`. Роли/права/сессии — через `GET /users/` (админский, постранично) или `GET /users/sessions/`. |
+| 10 | **Загрузка аватара — presigned PUT**, тем же механизмом, что и вложения чата (раздел 5.5), но валидация типа/размера файла происходит **асинхронно**, уже после подтверждения загрузки — `200` от `POST /profiles/avatar/upload_complete/` подтверждает приём запроса. Для невалидного файла аватар может не обновиться. См. раздел 4.5. |
+| 11 | **Онлайн участников** доступен в `GET /chats/{chat_id}/members/?include_presence=true` с учётом приватности. |
+| 12 | **WebSocket** принимает `subscribe`, `unsubscribe`, `resume`, `typing`, `ping` и `pong`. Дельта доменного события находится в `payload.event`, ключ дедупликации — `payload.event_id`. У `new_message` и `message_edited` есть полный `payload.message` (см. раздел 6). |
+| 13 | **Сессии используют UUID.** Повторный вход с тем же `device_id` завершает предыдущую сессию этого устройства. `DELETE /sessions/{session_id}/` завершает свою сессию, а с `user:update` — и чужую (см. 3.15). |
+| 14 | **Ограничение частоты** возвращает `429 TOO_MANY_REQEST` в обычном конверте ошибки. Задержка до повтора указана в `error.detail.RetryAfter` строкой в секундах. Сохраняйте написание кода как в API (см. 2.2). |
+| 15 | **`GET /users/me/`** возвращает облегчённый `UserResponse`: только `{id, username, email}`. Роли и права доступны через административный `GET /users/`, а свои активные сессии — через `GET /users/sessions/`. |
 | 16 | **`GET /users/sessions/`** возвращает голый массив `SessionDTO[]`, не обёрнутый в `PageResult`. |
-| 17 | **`PATCH /notifications/read_all/`** возвращает голое число (int) — количество обновлённых уведомлений, не объект. |
+| 17 | **`PATCH /notifications/read_all/`** отмечает все уведомления прочитанными и отвечает `200` с JSON `null`. Для актуального счётчика используйте `GET /notifications/unread_count/`. |
 | 18 | **Порядок путей в `/contacts` значим.** Статические `/contacts/import/`, `/contacts/search/`, `/contacts/blocked/` объявлены **до** параметризованного `/contacts/{user_id}/`. Для клиента это значит, что пользователя с таким `user_id`, как эти сегменты, не существует, а опечатка вида `/contacts/blocked` (без слэша) даст 404, а не список. |
 | 19 | **Поиска по email нет и не будет.** Идентификаторы адресной книги хранятся только как HMAC-SHA256 с серверным pepper (`user_identifiers`, `pending_contacts`), сырой email в базу не попадает. Сопоставление возможно лишь точным совпадением: клиент шлёт email в `POST /contacts/import/`, сервер сравнивает хеши. `GET /contacts/search/` ищет по `@username` и по префиксу имени, но не по почте. |
-| 20 | **Большой импорт отвечает `202`.** Батч свыше 100 записей уходит в фоновую задачу: тело ответа `{status: "queued", accepted}` без списка контактов, итог приходит WS-событием `contacts_import_completed`. Батч до 100 записей обрабатывается синхронно и отвечает `200` со `status: "done"`. Оба варианта принимают заголовок `Idempotency-Key`. |
+| 20 | **Большой импорт отвечает `202`.** Батч свыше 100 записей уходит в фоновую задачу: ответ содержит `status: "queued"`, `accepted` и пустой `contacts`, итог приходит WS-событием `contacts_import_completed`. Батч до 100 записей обрабатывается синхронно и отвечает `200` со `status: "done"`. Оба варианта принимают заголовок `Idempotency-Key`. |
 | 21 | **Список контактов — курсорная пагинация, не `PageResult`.** `GET /contacts/` отдаёт `{contacts, has_next, next_contact_id, version}`; `total` нет вообще. `version` приходит **только на последней странице** и является отметкой для дельта-синка: следующий запуск шлёт её в `updated_after` и получает только изменившееся. Удаления через дельту не видны, полный список нужно перечитывать периодически. |
 | 22 | **Запиненные чаты не участвуют в курсоре `GET /chats/`.** Они вырезаны из keyset-тела на **всех** страницах (`ChatMember.pinned_at IS NULL`) и приклеиваются отдельным запросом в начало **первой** страницы (курсор не передан), отсортированные по `pinned_at DESC`. Следствия для клиента: на второй и последующих страницах пинов не будет вообще — это не баг; `has_next`/`next_date`/`next_chat_id` считаются только по непинованной части, поэтому пины в лимит страницы не входят и страница может вернуть до `limit + 5` чатов. Порядок пинов задаётся `pinned_at DESC`, поля `pin_order` нет. |
 | 23 | **В чате два разных «мьюта», и путать их нельзя.** `me.is_muted` (колонка `muted_until`) — **модераторский**: участника заглушил админ, он не может писать. `is_muted_by_me` (колонка `notifications_muted_until`) — **личный мьют уведомлений**, ставится самим пользователем через `PATCH /chats/{chat_id}/state/` и режет только push: WebSocket-доставка замьютившему идёт как обычно, realtime мьют не трогает. |
 | 24 | **Серверный поиск по сообщениям ищет только `messages.content`.** `GET /chats/messages/search/` не ищет ни по именам файлов вложений, ни по названиям и описаниям чатов, ни по именам участников — только по тексту сообщения. Индекс полнотекстовый с конфигурацией `simple` (без стемминга, только нижний регистр), последний терм запроса матчится по префиксу, остальные точно: `догов кон` найдёт «договор» + «кон*», но не найдёт «договоры» по запросу «договор». Подстрочный поиск («*юдже*») не поддерживается. Ранжирования нет — порядок строго от новых к старым. Подсветку совпадений клиент делает сам. |
 | 25 | **У direct-чата собеседник приходит только в `GET /chats/`, полем `ChatDTO.peer`.** `name` и `avatar_s3_key` у direct не заполняются никогда, а `last_message` у пустого диалога `null` — без `peer` строку списка нечем отрисовать. У group/supergroup вместо него `members_preview` (до 3 участников кроме себя, по возрастанию `user_id`); у channel пусто и то и другое. В ответах `POST /chats/` и `PATCH /chats/{id}/` оба поля приходят пустыми — это не баг, они наполняются только в списке. См. 5.2. |
-| 25 | **`GET /profiles/` перестал быть публичным.** Списку и поиску профилей теперь нужен `Authorization`, и он ограничен 20 запросами в минуту. Поиск по одному полю ввода — параметр `q`: он ищет по `username` **ИЛИ** `display_name` одним запросом (минимум 2 символа). Старые `username`/`display_name` остались и по-прежнему комбинируются через **AND**; передать `q` вместе с любым из них — `422`, а не тихий приоритет. Форма ответа прежняя — `PageResult<ProfileDTO>`. См. 4.2. |
+| 25а | **`GET /profiles/` перестал быть публичным.** Списку и поиску профилей теперь нужен `Authorization`, и он ограничен 20 запросами в минуту. Поиск по одному полю ввода — параметр `q`: он ищет по `username` **ИЛИ** `display_name` одним запросом (минимум 2 символа). Старые `username`/`display_name` остались и по-прежнему комбинируются через **AND**; передать `q` вместе с любым из них — `422`, а не тихий приоритет. Форма ответа прежняя — `PageResult<ProfileDTO>`. См. 4.2. |
 | 26 | **Блокировка работает в чатах, но с задержкой доставки события.** Источник правды — `blocked_users` модуля profiles; чаты читают свою проекцию `chat_user_blocks`, которую наполняет консьюмер по `profiles.user.blocked/unblocked` (outbox → Kafka), поэтому блок вступает в силу в чатах через доли секунды, а не в момент ответа `POST /contacts/{id}/block/`. Последствия и коды ошибок — раздел 4.13. |
 | 27 | **`created_by` — это текущий владелец, а не исторический создатель.** `POST /chats/{chat_id}/transfer_ownership/` переписывает `created_by` на нового владельца (как флаг creator в Telegram): новый владелец не может выйти через `/leave/`, бывший — может. Клиенту, который сравнивал `created_by` со своим id, менять ничего не нужно. См. 5.2. |
 | 29 | **«Печатает…» — только через WebSocket и только эфемерно.** Клиент шлёт `{"op": "typing", "chat_id", "action"}`, получатели видят `typing_start`/`typing_stop`. Это не доменное событие: оно не пишется в БД, не идёт через outbox/Kafka, не попадает в `ws.history` и не переживает реконнект. Сервер сам режет повторы (одно и то же `action` — не чаще раза в 3 с), а кадр живёт 6 с (`expires_in`): клиент обязан гасить индикатор по таймеру и при `new_message` от того же автора, `typing_stop` может и не прийти. См. 6.3/6.4. |
@@ -64,7 +63,7 @@
 | 34 | **Ленту рисуют превью, а не оригиналы.** У фото, видео и кружков есть `previews` (WebP по большей стороне 320/800/1280, без апскейла — у маленьких картинок одна ступень своего размера) и `thumbhash` — заглушка до загрузки. Кэшировать превью по их `s3_key` (ссылки живут 300 с). `previews` пуст, если постер видео не удалось снять — плитку рисовать по `thumbhash`/`width`/`height`, а если и их нет, как раньше. См. 5.5. |
 | 36 | **Username меняется в auth, профиль и чаты догоняют событием.** `PUT /users/me/username/` отвечает новым именем сразу, логин по нему работает сразу, а `ProfileDTO.username`, `GET /profiles/u/{name}/` и `username` в чатах (`peer`, участники, авторы) обновляются через доли секунды (`auth.user.username_changed` → профиль → `profiles.profile.updated` → проекция чатов). В access-токене до ближайшего `POST /auth/refresh/` остаётся старое имя — после смены стоит сразу обновить токен. Новое имя: 5–32 символа, латиница, цифры и `_`, с буквы, не на `_`; занятость и `GET /profiles/u/{username}/` — **без учёта регистра**. Регистрация пока принимает прежний формат (`^[a-zA-Z0-9 ,.'-]+$`), такие имена остаются как есть до первой смены. См. 3.17. |
 | 37 | **У профиля история фото, а не один аватар.** `ProfileDTO.avatars` — по-прежнему текущее фото; вся история — `GET /profiles/{id}/photos/` (текущее первым, `is_main: true`). Новая загрузка становится текущим фото, прежние остаются в истории (до 100). `DELETE /profiles/avatar/` удаляет текущее, и текущим становится предыдущее — как в Telegram; `PUT /profiles/photos/{photo_id}/main/` возвращает старое фото на первое место. Ключи объектов у каждого фото свои (`{user_id}/{photo_id}/{size}.{fmt}`), поэтому картинку можно кэшировать по ключу. Приватность `photo` и блокировка скрывают всю историю. См. 4.5–4.5.1. |
-| 38 | **Вступление может превратиться в заявку.** `POST /chats/invites/{code}/join/` и `POST /chats/{chat_id}/join/` теперь отвечают `200 JoinChatResultDTO` со `status: "joined" | "requested"`: у ссылки с `creates_join_request` и у чата с `join_by_request` участником сразу не становятся — создаётся заявка, которую модерация (право `member:invite`) одобряет или отклоняет **пакетами** в `/chats/{chat_id}/join_requests/approve|decline/` (до 100 за раз) либо закрывает целиком через `DELETE /chats/{chat_id}/join_requests/`. Клиент обязан смотреть на `status`, а не на наличие чата в ответе. После отказа повторная заявка — только через час (`429 JOIN_REQUEST_RETRY_LATER`). События заявок по WS видят только обладатели `member:invite` (и заявитель — решение по своей). См. 5.8.1. |
+| 38 | **Вступление может превратиться в заявку.** `POST /chats/invites/{code}/join/` и `POST /chats/{chat_id}/join/` теперь отвечают `200 JoinChatResultDTO` со `status: "joined" \| "requested"`: у ссылки с `creates_join_request` и у чата с `join_by_request` участником сразу не становятся — создаётся заявка, которую модерация (право `member:invite`) одобряет или отклоняет **пакетами** в `/chats/{chat_id}/join_requests/approve/` и `/chats/{chat_id}/join_requests/decline/` (до 100 за раз) либо закрывает целиком через `DELETE /chats/{chat_id}/join_requests/`. Клиент обязан смотреть на `status`, а не на наличие чата в ответе. После отказа повторная заявка — только через час (`429 JOIN_REQUEST_RETRY_LATER`). События заявок по WS видят только обладатели `member:invite` (и заявитель — решение по своей). См. 5.8.1. |
 
 ---
 
@@ -76,10 +75,11 @@
 {BASE_URL}/api/v1/...
 ```
 
-`API_V1_STR = "/api/v1"`. Единственное исключение — служебные эндпоинты без версионирования и без префикса:
+`API_V1_STR = "/api/v1"`. Служебные пути FastAPI без префикса `/api/v1`:
 
 - `GET /health` — healthcheck, всегда возвращает `200 "Ok"`.
-- `GET /metrics` — Prometheus-метрики (не нужен фронтенду).
+- `GET /metrics` — Prometheus-метрики.
+- `GET /docs`, `GET /redoc`, `GET /openapi.json` — документация и схема HTTP API.
 
 ### 1.2 Заголовок авторизации
 
@@ -120,9 +120,9 @@ interface PageResult<T> {
 
 Query-параметры запроса, общие почти для всех списков: `page: int = 1` (`ge=1`), `page_size: int = 20` (`ge=1, le=100`), `sort: string | null` (см. 1.7).
 
-### 1.6 Курсорная пагинация (только в чатах)
+### 1.6 Курсорная пагинация
 
-`GET /chats/`, `GET /chats/{id}/messages/`, `GET /chats/{id}/members/` используют собственные DTO с курсором, а не `PageResult`. У них `has_next` — **реальное** поле. Подробности в разделе 6.
+`GET /chats/`, `GET /chats/{id}/messages/`, `GET /chats/{id}/members/` используют собственные DTO с курсором, а не `PageResult`. У них `has_next` — поле ответа. Другие курсорные списки включают `/contacts/`, `/contacts/blocked/` и списки внутри чата. Используйте курсор из описания конкретного маршрута (см. разделы 4 и 5).
 
 ### 1.7 Сортировка
 
@@ -130,8 +130,8 @@ Query-параметры запроса, общие почти для всех �
 
 ### 1.8 UUID и числовые ID
 
-- `user_id`, `notification_id`, `role_id` (система/чат/проект), `permission.id`, `session.id` — целые числа (`int`, некоторые `bigint`).
-- `chat_id`, `message_id`, `attachment_id`, `position_id`, `application_id`, `upload_token` — UUID-строки.
+- `user_id`, `profile_id`, `notification_id`, `role_id` (система/чат) и `permission.id` — целые числа (`int`, некоторые `bigint`).
+- `chat_id`, `message_id`, `attachment_id`, `session_id` и `upload_token` — UUID-строки.
 
 ### 1.9 Даты
 
@@ -174,25 +174,27 @@ interface ErrorResponse {
 
 **Код на Flutter должен читать поля как `response['error']['code']`, а НЕ `response['code']`.**
 
-### 2.2 Особые случаи, которые НЕ следуют формату из 2.1
+### 2.2 Валидация, ограничения частоты и ошибки маршрутизации
 
 | Случай | HTTP статус | Реальное тело ответа |
 |---|---|---|
 | Ошибка валидации запроса (Pydantic не смог распарсить body/query/path — опечатка в поле, не то число и т.п.) | 422 | `{ "error": { "code": "VALIDATION", "message": "Validation exception", "detail": [ { "loc": ["body","field"], "msg": "...", "type": "..." } ] } , "status": 422, "request_id": "...", "timestamp": ... }`. Код именно `"VALIDATION"` (не `"VALIDATION_EXCEPTION"`), и `detail` — **массив**, а не объект, как у всех остальных ошибок. |
-| Превышен rate limit | 429 | `{ "detail": "Too Many Requests" }` — **никакого** `error/status/request_id/timestamp`. Это чистый FastAPI `HTTPException`, обработчик `ApplicationError` его не перехватывает. |
+| Превышен лимит частоты (`RATE_LIMITER_ENABLED=true`) | 429 | `error.code: "TOO_MANY_REQEST"`, `error.detail: {"RetryAfter": "12"}`. `RetryAfter` — строка с числом секунд до повтора. |
 | Непойманное исключение сервера (баг) | 500 | `{ "error": { "code": "UNKNOWN_EXCEPTION", "message": "Unknown exception", "detail": null }, "status": 500, ... }` |
 
-Рекомендация для Flutter-слоя обработки ошибок: сначала проверять HTTP-статус на 429 отдельной веткой, затем пытаться распарсить `body['error']['code']`, с fallback на `body['detail']` (429/сырые FastAPI-ошибки) и общий "неизвестная ошибка" на случай сетевого сбоя без тела.
+При ошибке маршрутизации FastAPI возвращает стандартное `{"detail":"Not Found"}` (404) или `{"detail":"Method Not Allowed"}` (405). В клиенте сначала разбирайте `body.error`, затем `body.detail`, если конверта нет.
 
 ### 2.3 Коды по модулю `core` / auth-инфраструктура
 
 | code | HTTP | detail | Когда возникает |
 |---|---|---|---|
-| `NOT_AUTHENTICATED` | 401 | `{}` | Запрос на `🔒`-эндпоинт без заголовка `Authorization` вообще |
-| `INVALID_TOKEN` | 403 | `{}` | Токен есть, но невалиден (плохая подпись, не тот формат) |
+| `NOT_AUTHENTICATED` | 401 | `{}` | Запрос без Bearer-токена на маршрут с `CurrentUserGetter`, например `GET /users/me/` |
+| `INVALID_TOKEN` | 403 | `{}` | Невалидный токен, отсутствие Bearer-токена на маршрутах с `UserJWTDataGetter` или отсутствующая cookie на refresh/logout |
 | `EXPIRED_TOKEN` | 400 | `{}` | Access-токен истёк (обычно каждые 5 минут — самый частый кейс, триггер для refresh) |
 | `ACCESS_DENIED` | 403 | `{ "permissions": string[] }` | Не хватает системных прав (RBAC) либо аккаунт неактивен (`is_active=false`, тогда `permissions: []`) |
 | `VALIDATION` | 422 | `[{loc, msg, type}]` | Некорректное тело/query/path запроса (см. 2.2) |
+| `TOO_MANY_REQEST` | 429 | `{ "RetryAfter": string }` | Лимит частоты (2.2) |
+| `IDEMPOTENCY_CONFLICT` | 409 | `{ "key": string }` | Запрос с этим `Idempotency-Key` уже обрабатывается |
 | `UNKNOWN_EXCEPTION` | 500 | `null` | Непредвиденная ошибка сервера |
 
 ### 2.4 Коды модуля `auth` (`/auth`, `/users`, `/roles`, `/permissions`, `/sessions`)
@@ -211,8 +213,12 @@ interface ErrorResponse {
 | `NOT_FOUND_PERMISSIONS` | 404 | `{ "permissions": string[] }` |
 | `DUPLICATE_PERMISSION` | 409 | `{ "name": string }` |
 | `PROTECTED_PERMISSION` | 409 | `{ "permission": string }` — попытка изменить системную защищённую permission |
-| `NOT_FOUND_OR_INACTIVE_SESSION` | 400 | `{}` — refresh-токен не найден/сессия неактивна |
+| `NOT_FOUND_OR_INACTIVE_SESSION` | 400 | `{}` — Сессия отсутствует или завершена при refresh/logout. При `DELETE /sessions/{session_id}/` тот же код возвращается для чужой сессии без права `user:update` |
 | `OAUTH_STATE_NOT_FOUND` | 404 | `{ "state": string }` |
+| `INVALID_OAUTH_PROVIDER` | 400 | `{}` — провайдер callback отличается от сохранённого в `state` |
+| `OAUTH_INACTIVE` | 502 | `{}` — связанный OAuth-аккаунт неактивен |
+| `OAUTH_PROVIDER_UNAVAILABLE` | 502 | `{ "provider": string }` — ошибка провайдера или callback без `code` |
+| `USER_INACTIVE` | 403 | `{}` — пользователь не может войти через OAuth или обновить токены |
 | `LINKED_ANOTHER_USER_OAUTH` | 409 | `{ "provider": string }` |
 | `NOT_EXIST_PROVIDER_OAUTH` | 400 | `{ "provider": string }` — провайдер не `google`/`yandex`/`github` |
 | `OAUTH_EMAIL_NOT_VERIFIED` | 403 | `{ "provider": string }` — провайдер не подтвердил, что почта принадлежит аккаунту |
@@ -241,7 +247,7 @@ interface ErrorResponse {
 | `CONTACT_BLOCKED` | 409 | `{ "user_id": number }` — пользователь в блок-листе, сначала разблокировать |
 | `TOO_LONG_CONTACT_NAME` | 400 | `{ "name": string }` — локальное имя длиннее 64 символов |
 | `IMPORT_BATCH_TOO_LARGE` | 400 | `{ "limit": number, "current": number }` — батч импорта больше 500 записей (при запросе через HTTP отсекается схемой и даёт 422) |
-| `IDENTIFIER_QUOTA_EXCEEDED` | 429 | `{ "limit": number, "period": "24h" }` — исчерпана суточная квота новых идентификаторов (5000). В отличие от rate-limit'а FastAPI, приходит в обычном конверте ошибки |
+| `IDENTIFIER_QUOTA_EXCEEDED` | 429 | `{ "limit": number, "period": "24h" }` — исчерпана суточная квота новых идентификаторов (5000). |
 | `IDENTIFIER_PEPPER_NOT_CONFIGURED` | 503 | `{}` — на сервере не задан `CONTACT_IDENTIFIER_PEPPER`, хеширование недоступно |
 
 ⚠️ `AVATAR_NOT_TYPE_IMAGE` и `AVATAR_SIZE` (а при гонке двух загрузок и `PROFILE_PHOTOS_LIMIT`) возникают **асинхронно**, внутри фоновой задачи обработки аватара — они не приходят как HTTP-ответ ни на `/avatar/presign/`, ни на `/avatar/upload_complete/` (оба всегда отвечают `200`, если запрос сам по себе корректен). См. раздел 4.5.
@@ -260,7 +266,7 @@ interface ErrorResponse {
 | `ALREADY_CHAT_MEMBER` | 409 | `{ "user_id": number, "chat_id": string }` |
 | `TOO_LONG_CHAT_ROLE_NAME` | 400 | `{ "role_name": string, "max_len": 32 }` |
 | `DIRECT_CHAT_EXISTS` | 409 | `{ "chat_id": string }` |
-| `MEMBER_LIMIT_EXCEEDED` | 400 | `{ "limit": number }` — лимит зависит от типа чата (2/500/1000000/10000000), см. раздел 9 |
+| `MEMBER_LIMIT_EXCEEDED` | 400 | `{ "limit": number }` — лимит зависит от типа чата (1/2/500/1000000/10000000), см. 5.1 |
 | `PINNED_MESSAGES_LIMIT_EXCEEDED` | 400 | `{ "chat_id": string, "limit": 100 }` — в чате уже `MAX_PINNED_MESSAGES` закреплённых сообщений; см. 5.11 |
 | `SLOW_MODE_MULTIPLE_MESSAGES` | 400 | `{ "chat_id": string, "count": number }` — в чате slow mode, а `forward_many/` создал бы больше одного сообщения (комментарий тоже считается); переслать можно по одному. Staff и `slowmode:bypass` не ограничены |
 | `READ_RECEIPTS_UNAVAILABLE` | 400 | `{ "chat_id": string, "reason": "chat_type" \| "chat_too_large" \| "message_too_old", "max_members": 100, "retention_days": 7 }` — список прочитавших недоступен; см. 5.4.2 |
@@ -274,14 +280,13 @@ interface ErrorResponse {
 | `INVALID_UPLOAD_TOKEN` | 400 | `{ "token": string }` |
 | `ATTACHMENT_LIMIT_EXCEEDED` | 400 | `{ "count": number }` — макс. 10 медиа или 1 файл на сообщение |
 | `ATTACHMENT_NOT_FOUND` | 404 | `{ "attachment_id": string }` |
-| `IDEMPOTENCY_CONFLICT` | 409 | `{ "key": string }` — повторный запрос с тем же `Idempotency-Key` ещё обрабатывается |
 | `INVALID_MESSAGE` | 400 | `{ "reason": string }` |
 | `EMPTY_ATTACHMENT_UPLOAD_REQUEST` | 400 | `{}` |
 | `MAX_LIMIT_CURSOR` | 429 | `{ "max": number, "current": number }` — только в WS-команде `resume`, лимит 20 курсоров |
-| `INVALID_REACTION` | 400 | `{ "emoji": string }` — эмодзи не входит в каталог реакций; см. 6.7.4 |
-| `REACTION_NOT_ALLOWED` | 400 | `{ "emoji": string, "allowed": string[] }` — режим чата `some`, эмодзи не в белом списке; см. 6.7.4 |
-| `REACTIONS_DISABLED` | 403 | `{ "chat_id": string }` — в чате `reactions_mode = "none"`; см. 6.7.4 |
-| `TOO_MANY_REACTIONS` | 400 | `{ "limit": number, "scope": "user" \| "message" }` — превышен лимит реакций; см. 6.7.4 |
+| `INVALID_REACTION` | 400 | `{ "emoji": string }` — эмодзи не входит в каталог реакций; см. 5.7.4 |
+| `REACTION_NOT_ALLOWED` | 400 | `{ "emoji": string, "allowed": string[] }` — режим чата `some`, эмодзи не в белом списке; см. 5.7.4 |
+| `REACTIONS_DISABLED` | 403 | `{ "chat_id": string }` — в чате `reactions_mode = "none"`; см. 5.7.4 |
+| `TOO_MANY_REACTIONS` | 400 | `{ "limit": number, "scope": "user" \| "message" }` — превышен лимит реакций; см. 5.7.4 |
 | `INVALID_CHAT_USERNAME` | 400 | `{ "username": string, "reason": "length" \| "format" \| "reserved" }` — см. 5.9 |
 | `CHAT_USERNAME_TAKEN` | 409 | `{ "username": string }` — имя занято другим чатом (сравнение без учёта регистра) |
 | `CHAT_USERNAME_NOT_ALLOWED` | 400 | `{ "chat_id": string, "reason": "direct_chat" \| "chat_not_public" }` — публичное имя бывает только у публичной группы/канала |
@@ -303,7 +308,7 @@ interface ErrorResponse {
 | `CALLS_PRIVACY_RESTRICTED` | 403 | `{ "chat_id": string \| null, "user_id": number }` — настройка `calls` собеседника не пускает вызывающего в звонок. См. 4.14 |
 | `PRIVACY_EXCEPTIONS_LIMIT` | 400 | `{ "rule": string, "limit": number, "current": number }` — в одном правиле больше 100 исключений (`allow` + `deny`). См. 4.14 |
 
-⚠️ `ATTACHMENT_MEDIA_VALIDATION` (класс `AttachmentMediaValidationError`) в этой таблице **намеренно не указан** — он никогда не долетает до HTTP-ответа: возникает только внутри фонового воркера `ProccessAttachmentsCommandHandler` (см. 6.5), там же перехватывается и сворачивается в `attachment_status: "error"`. Клиенту как код ошибки API не отдаётся.
+⚠️ `ATTACHMENT_MEDIA_VALIDATION` (класс `AttachmentMediaValidationError`) в этой таблице **намеренно не указан** — он никогда не долетает до HTTP-ответа: возникает только внутри фонового воркера `ProccessAttachmentsCommandHandler` (см. 5.5), там же перехватывается и сворачивается в `attachment_status: "error"`. Клиенту как код ошибки API не отдаётся.
 
 ### 2.7 Коды модуля `notifications`
 
@@ -311,6 +316,7 @@ interface ErrorResponse {
 |---|---|---|
 | `NOT_FOUND_NOTIFICATION` | 404 | `{ "notification_id": number }` |
 | `NOTIFICATION_ACCESS_DENIED` | 403 | `{ "notification_id": number }` |
+| `ALREADY_EXIST_DEVICE_TOKEN` | 400 | `{}` — этот push-токен уже активен для пользователя |
 
 
 ## 3. Аутентификация и пользователи
@@ -338,7 +344,7 @@ interface ErrorResponse {
 ```
 Если `password` не проходит проверку сложности → `422 VALIDATION` (ошибка на уровне Pydantic, ещё до бизнес-логики). Если `password !== password_repeat` → `400 PASSWORD_MISMATCH` (проверяется в обработчике команды, а не в схеме).
 
-**Response `201`** (`UserResponse` — **не** полный `UserDTO**):
+**Response `201`** (`UserResponse`):
 ```ts
 { id: number; username: string; email: string }
 ```
@@ -347,15 +353,17 @@ interface ErrorResponse {
 
 Формат при регистрации пока прежний, шире правил смены (3.17): клиенты валидируют форму по нему. Имя с пробелом или запятой зарегистрировать можно, а сменить на такое — нет.
 
-После успешной регистрации бэкенд асинхронно (через Kafka) создаёт профиль пользователя — см. раздел 4.1. Пользователь создаётся сразу с `is_active=true`, `is_verified=false`, ролью `user`.
+Регистрация создаёт пользователя с ролью `user` и `is_verified=false`. Начальное `is_active` задаёт `USER_IS_ACTIVE` (значение по умолчанию в коде — `false`). Подтверждение почты выставляет `is_verified=true`, а профиль создаётся асинхронно по событию верификации (см. 4.1). Для входа аккаунт должен быть активен.
 
 ### 3.3 `POST /auth/login/` ⚠️ form-urlencoded, не JSON
 
-**Request:** `Content-Type: application/x-www-form-urlencoded`, тело — стандартная OAuth2-форма:
+**Request:** `Content-Type: application/x-www-form-urlencoded`, поля `username` и `password` обязательны:
 ```
 username=<строка>&password=<строка>
 ```
-Поле называется именно `username`, даже если по факту сервер, вероятно, ищет пользователя и по email тоже (это одно текстовое поле логина). `grant_type`/`scope`/`client_id`/`client_secret` можно не передавать.
+Если `username` содержит `@`, сервер ищет по email, иначе — по имени пользователя. `grant_type`, если указан, должен быть `password`. `scope`, `client_id` и `client_secret` опциональны.
+
+В той же форме можно передать `device_id`, `platform`, `device_name`, `os_version`, `app_version`, `fcm_token`. Значения для пропущенных `device_id`, `platform` и `device_name` — пустая строка, `unknown` и `Unknown device` соответственно. Устройство определяется парой «пользователь + `device_id`». Повторный вход с той же парой завершает предыдущую сессию и создаёт новую. При входе без `device_id` все такие клиенты пользователя используют одну пару. Для получения push используйте `POST /devices/` (см. 7.1).
 
 Rate limit: 4 запроса / 5 минут (по IP+маршруту).
 
@@ -373,50 +381,63 @@ Rate limit: 4 запроса / 5 минут (по IP+маршруту).
 
 Rate limit: 4 запроса / 5 минут.
 
-**Response `200`**: `AccessTokenResponse` (то же самое, `{access_token}}`), плюс обновлённая `Set-Cookie: refresh_token=...` (ротация refresh-токена при каждом обновлении).
+**Response `200`**: `AccessTokenResponse` (`{ access_token: string }`), плюс обновлённая `Set-Cookie: refresh_token=...` (ротация refresh-токена при каждом обновлении).
 
-**Ошибки:** `400 INVALID_TOKEN` / `400 EXPIRED_TOKEN`, `404 NOT_FOUND_OR_INACTIVE_SESSION`.
+**Ошибки:** `400 EXPIRED_TOKEN` / `NOT_FOUND_OR_INACTIVE_SESSION`, `403 INVALID_TOKEN` / `USER_INACTIVE`, `404 NOT_FOUND_USER`, `409 TOKEN_IN_BLACKLIST`. Повторное использование отозванного refresh-токена при активной сессии завершает эту сессию. Выполняйте только один refresh одновременно.
 
 ### 3.5 `POST /auth/logout/`
 
 Без тела запроса (тоже читает `refresh_token` из cookie). **Response `204`**. Удаляет cookie на клиенте (`Set-Cookie` с истёкшим временем) и деактивирует сессию на сервере.
 
-**Ошибки:** `400 INVALID_TOKEN`.
+**Ошибки:** `400 EXPIRED_TOKEN` / `NOT_FOUND_OR_INACTIVE_SESSION`, `403 INVALID_TOKEN`, `409 TOKEN_IN_BLACKLIST`.
 
 ### 3.6 Подтверждение email
 
 1. **`POST /auth/verifications/email/`** — запросить код. Rate limit: 3/час.
-   Request: `{ email: string }`. Response `204`. Ошибки: `404 NOT_FOUND_USER`.
+   Request: `{ email: string }`. Ответ `204` для любого валидного email. Письмо отправляется, если аккаунт найден.
 2. **`POST /auth/verifications/email/verify/`** — подтвердить. Rate limit: 3/час.
-   Request: `{ token: string }`. Response `204`. Ошибки: `400 INVALID_TOKEN`, `404 NOT_FOUND_USER`.
+   Request: `{ token: string }`. Response `204`. Ошибки: `403 INVALID_TOKEN`, `404 NOT_FOUND_USER`.
    Токен приходит пользователю на email (ссылка/код, шаблон письма вне зоны ответственности фронтенда) и живёт `EMAIL_RESET_TOKEN_EXPIRE_MINUTES = 15` минут.
 
 ### 3.7 Сброс пароля
 
-1. **`POST /auth/password-resets/`** — запросить код сброса. Rate limit: 3/час.
-   Request: `{ email: string }`. Response `204`. Ошибки: `404 NOT_FOUND_USER`.
-2. **`POST /auth/password-resets/confirm/`** — подтвердить новый пароль. Rate limit: 3/час.
+1. **`POST /auth/password/send_reset/`** — запросить код сброса. Rate limit: 3/час.
+   Request: `{ email: string }`. Ответ `204` для любого валидного email. Письмо отправляется, если аккаунт найден.
+2. **`POST /auth/password/reset/`** — подтвердить новый пароль. Rate limit: 3/час.
    Request (`ResetPasswordRequest`, наследует `PasswordMixinSchema`):
    ```ts
    { token: string; password: string; password_repeat: string }
    ```
-   Те же правила сложности пароля, что и при регистрации. Response `204`. Ошибки: `400 INVALID_TOKEN` / `400 PASSWORD_MISMATCH`, `404 NOT_FOUND_USER`.
+   Те же правила сложности пароля, что и при регистрации. Код живёт 15 минут по умолчанию, ответ `204`. Ошибки `403 INVALID_TOKEN`, `400 PASSWORD_MISMATCH`, `404 NOT_FOUND_USER`.
+3. **`POST /auth/password/change/`** 🔒 — сменить пароль с телом `{ old_password: string; password: string; password_repeat: string }`. Лимит 3/час, ответ `204`. Неверный старый пароль, отсутствие локального пароля или несовпадение новых паролей возвращают `400 PASSWORD_MISMATCH`. Также возможен `404 NOT_FOUND_USER`.
+
+После сброса или смены пароля старые refresh-токены пользователя отзываются. Клиенту потребуется повторный вход.
 
 ### 3.8 OAuth (Google / Yandex / GitHub)
 
 `{provider}` ∈ `google | yandex | github`. Неверный провайдер → `400 NOT_EXIST_PROVIDER_OAUTH`.
 
-1. **`GET /auth/oauth/{provider}/authorize/`** 🔓 — получить URL для редиректа на страницу авторизации провайдера (обычный вход/регистрация через OAuth). Rate limit: 4/5мин.
+1. **`POST /auth/oauth/{provider}/authorize/`** 🔓 — получить URL для редиректа на страницу авторизации провайдера (обычный вход/регистрация через OAuth). Rate limit: 4/5мин.
    Response `200`: `{ url: string }`. Открыть этот `url` в системном браузере/WebView.
-2. **`GET /auth/oauth/{provider}/authorize/connect/`** 🔒 — привязать OAuth-провайдера к уже залогиненному аккаунту. Требует `Authorization`. Rate limit: 4/5мин.
+2. **`POST /auth/oauth/{provider}/authorize/connect/`** 🔒 — привязать OAuth-провайдера к уже залогиненному аккаунту. Требует `Authorization`. Rate limit: 4/5мин.
    Response `200`: `{ url: string }`.
+
+   Оба `POST` принимают JSON `DeviceMetadataRequest`:
+   ```ts
+   { device_id: string; platform: string; device_name: string;
+     os_version?: string | null; app_version?: string | null; fcm_token?: string | null }
+   ```
+   Сервер использует PKCE (`S256`) и хранит `state` 10 минут. Успешный обмен требует того же провайдера. При callback с `code` состояние расходуется однократно.
+
 3. **`GET /auth/oauth/{provider}/callback/?code=...&state=...`** 🔓 — callback от провайдера (обычно провайдер сам делает редирект браузера сюда; фронтенду нужно перехватить редирект / deep link и переслать `code`+`state`, либо это должно открываться прямо в системном браузере, а моб. приложение ловит финальный deep-link с результатом — конкретная схема зависит от того, как настроен `redirect_uri` у провайдера в конфиге бэкенда, уточнить у бэкенд-команды).
    Response `200`: `AccessTokenResponse` + `Set-Cookie: refresh_token`.
-   Ошибки: `400 NOT_EXIST_PROVIDER_OAUTH` / `OAUTH_EMAIL_NOT_PROVIDED`, `403 OAUTH_EMAIL_NOT_VERIFIED`, `404 OAUTH_STATE_NOT_FOUND` / `NOT_FOUND_USER`, `409 LINKED_ANOTHER_USER_OAUTH`, `502 OAUTH_PROVIDER_UNAVAILABLE`.
+   Лимит 3/час. `state` обязателен. Callback без `code` возвращает `502 OAUTH_PROVIDER_UNAVAILABLE`. Возможны также `400 INVALID_OAUTH_PROVIDER` / `OAUTH_EMAIL_NOT_PROVIDED`, `403 OAUTH_EMAIL_NOT_VERIFIED` / `USER_INACTIVE`, `404 OAUTH_STATE_NOT_FOUND` / `NOT_FOUND_USER`, `409 LINKED_ANOTHER_USER_OAUTH`, `502 OAUTH_INACTIVE`. Чтобы привязать провайдера к существующему аккаунту с тем же email, используйте `authorize/connect/`.
 
    **Почта должна быть подтверждена у провайдера.** Google обязан вернуть `email_verified`, GitHub — хотя бы один адрес с `verified: true` (неподтверждённый primary пропускается). У Yandex флага подтверждения в API нет: адреса в ответе — собственные адреса аккаунта, проверяется только их наличие.
 
    **Username при первом входе** берётся у провайдера (Google `name`, Yandex `login`/`display_name`, GitHub `login`): кириллица транслитерируется, недопустимые символы срезаются под тот же набор, что и при регистрации. Если имени нет или после чистки ничего не осталось — берётся локальная часть почты, затем `user`. Занятое (без учёта регистра) или зарезервированное имя получает суффикс вида `-a1b2c3`. Почта в username больше не попадает.
+
+4. **`GET /auth/oauth/`** 🔒 — список привязок пользователя, `200 OAuthAccountDTO[]`. Поля `id`, `user_id` и `provider_user_id` в ответе числовые, `provider` — `google | yandex | github`, `provider_email` — строка, `is_active` — boolean.
 
 ### 3.9 `GET /users/me/` ⚠️ облегчённый ответ
 
@@ -424,11 +445,11 @@ Rate limit: 4 запроса / 5 минут.
 ```ts
 { id: number; username: string; email: string }
 ```
-Для ролей/прав нужен отдельный запрос (нет прямого self-эндпоинта для этого — доступно только админам через `GET /users/` с фильтром по id, либо через `GET /users/sessions/` для сессий).
+Роли и права доступны через административный `GET /users/`. Свои активные сессии возвращает `GET /users/sessions/`.
 
-Внутренняя проверка: аккаунт должен быть `is_active=true` (по умолчанию `true` сразу при регистрации, в текущей кодовой базе флаг деактивации не выставляется автоматически нигде — то есть на практике эта проверка почти всегда проходит).
+`GET /users/me/` требует активного аккаунта (`is_active=true`).
 
-**Ошибки:** `400 INVALID_TOKEN`, `403 ACCESS_DENIED`, `404 NOT_FOUND_USER`.
+**Ошибки:** `401 NOT_AUTHENTICATED`, `400 EXPIRED_TOKEN`, `403 INVALID_TOKEN` / `ACCESS_DENIED`, `404 NOT_FOUND_USER`.
 
 ### 3.10 Управление ролями/правами пользователя (админ)
 
@@ -441,11 +462,13 @@ Rate limit: 4 запроса / 5 минут.
 
 Проверка прав — это `user_permissions ⊇ required_permissions` (пользователь должен иметь **все** перечисленные права; роли `super_admin`/`system_admin` проходят любую проверку автоматически). Ошибки: `403 ACCESS_DENIED` (`detail.permissions` = недостающие права), `404 NOT_FOUND_ROLE` / `NOT_FOUND_PERMISSIONS` / `NOT_FOUND_USER`.
 
+**`DELETE /users/{user_id}/`** 🔒 — удалить свой аккаунт. Для удаления чужого нужно `user:update`. Ответ `204`. Возможны `403 ACCESS_DENIED` и `404 NOT_FOUND_USER`.
+
 ### 3.11 `GET /users/` (список пользователей, админ)
 
 Требует `user:view`.
 
-Query (`GetUsersRequest`): `id?, username?, email?, is_active?: bool, is_verified?: bool, role_name?, page=1, page_size=20, sort?`.
+Query (`GetUsersRequest`): `email?`, `username?`, `is_active?`, `is_verified?`, `is_deleted?`, `created_after?`, `created_before?`, `updated_after?`, `updated_before?`, `has_oauth_accounts?`, `has_sessions?`, `role_names?: string[]`, `permission_names?: string[]`, `page=1`, `page_size=20`, `sort=created_at:desc`.
 
 **Response `200`**: `PageResult<UserDTO>` — здесь уже **полный** объект:
 ```ts
@@ -465,15 +488,16 @@ interface PermissionDTO { id: number; name: string }
 
 ### 3.12 `GET /users/sessions/` ⚠️ голый массив
 
-Свои сессии текущего пользователя. **Response `200`: `SessionDTO[]`** — именно массив, БЕЗ обёртки `{items:[...]}`/`PageResult`.
+Свои активные сессии текущего пользователя. **Response `200`: `SessionDTO[]`** — именно массив, БЕЗ обёртки `{items:[...]}`/`PageResult`.
 ```ts
 interface SessionDTO {
-  id: number;
+  id: string;               // UUID сессии
   user_id: number;
-  device_info: string;
+  ip_address: string;
   user_agent: string;
-  last_activity: string; // ISO datetime
-  is_active: boolean;
+  last_activity: string;    // ISO 8601
+  last_ip_address: string;
+  revoked_at: string | null;
 }
 ```
 
@@ -481,7 +505,7 @@ interface SessionDTO {
 
 | Метод | Путь | Права | Request | Response |
 |---|---|---|---|---|
-| GET | `/roles/` | `role:view` | Query: `GetRolesRequest {name?, page, page_size, sort}` | `PageResult<RoleDTO>` |
+| GET | `/roles/` | `role:view` | Query: `GetRolesRequest {name?, security_level?, min_security_level?, max_security_level?, permission_names?, page, page_size, sort}` | `PageResult<RoleDTO>` |
 | POST | `/roles/` | `role:create` | `RoleCreateRequest {name: string, description: string, security_level: number, permissions: string[]}` | `201`, пусто |
 | POST | `/roles/{role_name}/permissions/` | `role:create` | `RolePermissionRequest {permission: string[]}` ⚠️ поле называется `permission` (без "s"), не `permissions` | `200`, пусто |
 | DELETE | `/roles/{role_name}/permissions/` | `role:update` | `RolePermissionRequest {permission: string[]}` | `200`, пусто |
@@ -500,16 +524,16 @@ interface SessionDTO {
 
 Ошибки: `403 ACCESS_DENIED`, `404 NOT_FOUND_PERMISSIONS`, `409 PROTECTED_PERMISSION`.
 
-### 3.15 Сессии — админский обзор (`/sessions/`)
+### 3.15 Список и завершение сессий (`/sessions/`)
 
-Отличается от `GET /users/sessions/` (там — только свои): здесь можно смотреть/завершать сессии по фильтру.
+`GET /sessions/` — административный список с фильтрами. `DELETE /sessions/{session_id}/` принимает UUID из `SessionDTO.id` и позволяет завершить свою сессию.
 
 | Метод | Путь | Права | Query/Request | Response |
 |---|---|---|---|---|
-| GET | `/sessions/` | `user:view` | `GetSessionsRequest {user_id?, is_active?, page, page_size, sort}` | `PageResult<SessionDTO>` |
-| DELETE | `/sessions/{session_id}/` | `user:update` | — | `204` |
+| GET | `/sessions/` | `user:view` | `GetSessionsRequest {user_id?, device_id?, last_activity_after?, last_activity_before?, is_active?, page, page_size, sort}` | `PageResult<SessionDTO>` |
+| DELETE | `/sessions/{session_id}/` | Своя сессия или `user:update` | — | `204` |
 
-Ошибки: `403 ACCESS_DENIED`, `404 NOT_FOUND_OR_INACTIVE_SESSION`.
+Список без `user:view` возвращает `403 ACCESS_DENIED`. Удаление отсутствующей или недоступной чужой сессии возвращает `400 NOT_FOUND_OR_INACTIVE_SESSION`.
 
 ### 3.16 Сид-данные системных ролей (справочно)
 
@@ -579,7 +603,7 @@ interface UsernameAvailabilityDTO {
 Эндпоинта `POST /profiles/` **не существует**. `profile.id` всегда равен `user.id` (связь 1:1).
 
 Профиль создаёт консьюмер модуля `profiles`, слушающий топик `auth`: событие `auth.user.verified`
-приходит при подтверждении почты (`POST /users/verify/`), а у OAuth-пользователей — сразу при первом
+приходит при подтверждении почты (`POST /auth/verifications/email/verify/`), а у OAuth-пользователей — сразу при первом
 входе через провайдера. Тем же событием заводится идентификатор адресной книги и разбираются
 ожидающие импорты (см. 4.11). На `auth.user.created` профиль не создаётся: в этом событии нет `user_id`.
 
@@ -595,7 +619,7 @@ Query (`GetProfilesRequest`): `q?, username?, display_name?, skills?: string[], 
 **Эндпоинт больше не публичный.** Единый параметр `q` делает перебор пользовательской базы
 дешёвым (один запрос вместо двух), поэтому список закрыт токеном и ограничен по частоте:
 `20` запросов в `60` секунд на клиента (`PROFILE_SEARCH_RATE_TIMES` / `PROFILE_SEARCH_RATE_SECONDS`).
-Превышение — `429` в формате из 2.2 (`{"detail": "Too Many Requests"}`), без `Authorization` — `401 NOT_AUTHENTICATED`.
+Превышение возвращает `429 TOO_MANY_REQEST` (2.2). Запрос без Bearer-токена возвращает `403 INVALID_TOKEN`.
 
 **`q` — поиск по одному полю ввода**: совпадение по `username` **ИЛИ** по `display_name`
 (`ILIKE '%q%'`, регистр не важен, `%` и `_` внутри `q` экранируются и ищутся буквально).
@@ -663,7 +687,7 @@ interface ProfileLinkDTO { profile_id: number; provider: string; contact: string
 
 Разрешено редактировать свой профиль (`profile_id == текущий user_id`) без ограничений, либо чужой — только если у вызывающего есть системные права `profile:update` **и** `user:update` одновременно.
 
-**Request** (`ProfileUpdateRequest`, все поля необязательны, `null`/отсутствие = не менять... **однако** обработчик применяет их напрямую, включая `null`, так что на практике стоит слать полный набор актуальных значений при каждом апдейте, а не только изменённое поле):
+**Request** (`ProfileUpdateRequest`). Передавайте все актуальные значения профиля. Пропущенное поле обрабатывается как `null`, а пропущенный `skills` сбрасывается до пустого списка.
 ```ts
 {
   specialization?: string | null;
@@ -674,9 +698,9 @@ interface ProfileLinkDTO { profile_id: number; provider: string; contact: string
 }
 ```
 
-**Response `200`**: пустое тело. Ошибки: `400 TOO_LONG_*`, `403 ACCESS_DENIED`, `404 NOT_FOUND_PROFILE`.
+Ответ `200` с JSON `null`. Ошибки `400 TOO_LONG_*`, `403 ACCESS_DENIED`, `404 NOT_FOUND_PROFILE`.
 
-### 4.5 Загрузка аватара — presigned PUT (тот же механизм, что и вложения чата, см. раздел 6.5)
+### 4.5 Загрузка аватара — presigned PUT (тот же механизм, что и вложения чата, см. раздел 5.5)
 
 Двухшаговый флоу, всегда только для **своего** профиля (`profile_id` в пути не передаётся, привязка идёт по JWT).
 
@@ -747,9 +771,9 @@ interface ProfilePhotoDTO {
 
 Это соц-ссылки в профиле (github, telegram, сайт), а **не** адресная книга — она живёт в `/contacts`, см. 4.7.
 
-- **`POST /profiles/{profile_id}/links/`** 🔒 — `{ provider: string; contact: string }` → `200`, пусто.
+- **`POST /profiles/{profile_id}/links/`** 🔒 — `{ provider: string; contact: string }` → `200` с JSON `null`.
   Повторный вызов с тем же `provider` перезаписывает значение.
-- **`DELETE /profiles/{profile_id}/links/{provider}/`** 🔒 → `200`, пусто. Удаление несуществующей ссылки — тоже `200`.
+- **`DELETE /profiles/{profile_id}/links/{provider}/`** 🔒 → `200` с JSON `null`. Удаление несуществующей ссылки — тоже `200`.
 
 Оба требуют владения профилем либо прав `profile:update` + `user:update`.
 
@@ -854,8 +878,8 @@ interface ContactListDTO {
 
 ### 4.11 `POST /contacts/import/` 🔒 — импорт адресной книги
 
-Лимит частоты: 5 запросов за 10 минут (обычный `429` FastAPI, см. 0.14). Поддерживает заголовок
-`Idempotency-Key`: повтор с тем же ключом вернёт сохранённый результат, а параллельный повтор — `409 IDEMPOTENCY_CONFLICT`.
+Лимит частоты: 5 запросов за 10 минут (`429 TOO_MANY_REQEST`, см. 2.2). Поддерживает заголовок
+`Idempotency-Key`: успешный результат сохраняется на 24 часа. Ключ действует для пользователя отдельно в синхронном и фоновом режимах. Если такой запрос ещё обрабатывается, возможен `409 IDEMPOTENCY_CONFLICT`.
 
 ```ts
 // Request (ImportContactsRequest), 1..500 записей
@@ -884,8 +908,7 @@ interface ContactListDTO {
 - Свой собственный адрес и заблокированные пользователи в контакты не попадают, в `matched` не считаются.
 - Неизвестные адреса складываются в «ожидание»: когда владелец такого email подтвердит регистрацию,
   контакт появится сам, а клиент увидит его при следующем дельта-синке.
-- Ошибки: `409 CONTACT_LIMIT_EXCEEDED`, `429 IDENTIFIER_QUOTA_EXCEEDED` (в конверте ошибки, в отличие
-  от rate-limit'а), `422` при батче больше 500 записей или пустом списке.
+- Ошибки: `409 CONTACT_LIMIT_EXCEEDED`, `429 IDENTIFIER_QUOTA_EXCEEDED`, `422` при батче больше 500 записей или пустом списке.
 
 ### 4.12 `GET /contacts/search/` 🔒 — поиск
 
@@ -1064,8 +1087,6 @@ interface PrivacySettingsDTO {
 
 Базовый путь для всех эндпоинтов ниже (если не указано иное) — `/chats` и вложенные `/chats/{chat_id}/...`. Все требуют авторизации.
 
-> ⚠️ **Раздел полностью пересобран в версии 2.1** по коду на коммите `7162e9b`. Главные добавления относительно версии 2.0: реакции (5.7), голосовые сообщения и видео-кружки (5.5), поле `profile` в DTO сообщений и участников, `last_message` в `ChatDTO`. (Ссылка на расширенную версию с построчными ссылками на код, ранее заявленную как `docs/chats-module.md`, убрана — такого файла в репозитории нет.)
-
 ### 5.0 Карта путей модуля (из `app/chats/routers.py`)
 
 | Префикс | Файл роутера | Тег | Подключён? |
@@ -1087,9 +1108,11 @@ interface PrivacySettingsDTO {
 
 ### 5.1 Типы чатов и роли — коротко
 
-`ChatType`: `"direct" | "group" | "supergroup" | "channel"`. У каждого чата есть роли участников с числовым `role_id` (owner=1, admin=2, editor=3, direct=4, member=5, viewer=6) и построчной картой прав (`chat:delete`, `member:kick`, `message:send`, ...). Полная таблица — раздел 8.1. Лимиты участников по типу: direct=2, group=500, supergroup=1 000 000, channel=10 000 000 (иначе — обычный `MAX_MEMBERS=1000`).
+`ChatType`: `"favorites" | "direct" | "group" | "supergroup" | "channel"`. У каждого чата есть роли участников с числовым `role_id` (owner=1, admin=2, editor=3, direct=4, member=5, viewer=6) и построчной картой прав (`chat:delete`, `member:kick`, `message:send`, ...). Полная таблица — раздел 8.1. Лимиты участников по типу: `favorites=1`, `direct=2`, `group=500`, `supergroup=1 000 000`, `channel=10 000 000`.
 
-`ChatFanoutStrategy` (внутреннее, клиенту не отдаётся): `fanout_on_write | active_subscribers | channel_subscribers`.
+Для «Избранного» отправьте `POST /chats/` с `{ "chat_type": "favorites", "member_ids": [] }`. Единственный участник — создатель с ролью `owner`. Повторный `POST` создаёт ещё один чат такого типа, поэтому храните `id` существующего. Для обычных доменных событий «Избранного» рассылка отключена (`NONE`). Новые сообщения доступны в REST и при догрузке истории через `subscribe`/`resume` (раздел 6).
+
+`ChatFanoutStrategy` (внутреннее, клиенту не отдаётся): `NONE | fanout_on_write | active_subscribers | channel_subscribers`.
 
 ### 5.2 Чаты — CRUD, join/leave
 
@@ -1134,15 +1157,17 @@ interface PrivacySettingsDTO {
 {
   name?: string | null;            // ≤ 255 симв.
   description?: string | null;     // ≤ 1024 симв.
-  chat_type?: "direct" | "group" | "supergroup" | "channel";  // по умолчанию "direct"
-  member_ids?: number[];           // ≤ 100 элементов. Для "direct" ОБЯЗАТЕЛЬНО ровно 1 элемент (иначе MEMBER_LIMIT_EXCEEDED)
+  chat_type?: "favorites" | "direct" | "group" | "supergroup" | "channel";  // по умолчанию "direct"
+  member_ids?: number[];           // ≤ 100 элементов. Для "direct" укажите одного собеседника, для "favorites" — []
   is_public?: boolean;             // по умолчанию false
-  admin_only?: boolean;            // по умолчанию false — писать могут только admin+
+  join_by_request?: boolean;       // по умолчанию false, см. 5.8.1
+  admin_only?: boolean;            // по умолчанию false — отправка проверяет роль и право message:send_admin_only (8.1)
   slow_mode_seconds?: number;      // 0..86400
-  permissions?: Record<string, boolean>;  // override дефолтных прав чата
+  permissions?: Record<string, boolean>;  // настройки чата, учитываемые при проверках доступа (8.1)
 }
 // UpdateChatRequest — все поля опциональны, null = не менять
-{ name?, description?, is_public?, admin_only?, slow_mode_seconds?, permissions? }
+{ name?, description?, is_public?, join_by_request?, admin_only?, slow_mode_seconds?,
+  permissions?, reactions_mode?, allowed_reactions? }  // реакции — см. 5.7.5
 
 // UpdateChatStateRequest — ВНИМАНИЕ: семантика опциональности здесь ДРУГАЯ, чем у UpdateChatRequest.
 // Поле отсутствует в теле = не менять. Поле передано как null = снять/очистить.
@@ -1160,13 +1185,14 @@ interface PrivacySettingsDTO {
 ```ts
 interface ChatDTO {
   id: string; seq_counter: number; last_activity_at: string | null;
-  type: "direct" | "group" | "supergroup" | "channel";
+  type: "favorites" | "direct" | "group" | "supergroup" | "channel";
   name: string | null; description: string | null; avatar_s3_key: string | null;
   username: string | null;          // публичное имя без "@", только у публичных group/supergroup/channel (5.9)
   avatar_url: string | null;        // готовая ссылка на аватар 64px (jpg) группы/канала, = avatar_s3_key (5.10)
   avatars: Record<"32"|"64"|"256"|"512", Record<"jpg"|"webp", string>>;  // все варианты; {} — аватара нет
-  is_public: boolean; admin_only: boolean; slow_mode_seconds: number;
+  is_public: boolean; join_by_request: boolean; admin_only: boolean; slow_mode_seconds: number;
   permissions: Record<string, boolean>;
+  reactions_mode: "all" | "some" | "none"; allowed_reactions: string[];
   created_by: number; member_count: number; unread_count: number;
   me: MemberChatDTO | null;         // данные о текущем пользователе как участнике (роль, МОДЕРАТОРСКИЙ мьют, бан)
   last_read: ReadDetail | null;     // { last_read_message_seq: number, last_read_at: string }
@@ -1191,16 +1217,17 @@ interface ChatStateDTO {   // ответ PATCH /chats/{id}/state/ — тольк
   notifications_muted_until: string | null; is_muted_by_me: boolean;
   draft: string | null; draft_updated_at: string | null;
 }
-interface ChatDetailDTO {   // ответ GET /chats/{id}/ — отличается от ChatDTO: вместо unread_count/me/last_read/last_message даёт полный список участников
+interface ChatDetailDTO {   // GET /chats/{chat_id}/: карточка чата с превью участников
   id: string; seq_counter: number; last_activity_at: string | null;
-  type: "direct" | "group" | "supergroup" | "channel";
+  type: "favorites" | "direct" | "group" | "supergroup" | "channel";
   name: string | null; description: string | null; avatar_s3_key: string | null;
   username: string | null; avatar_url: string | null;
   avatars: Record<"32"|"64"|"256"|"512", Record<"jpg"|"webp", string>>;
-  is_public: boolean; admin_only: boolean; slow_mode_seconds: number;
+  is_public: boolean; join_by_request: boolean; admin_only: boolean; slow_mode_seconds: number;
   permissions: Record<string, boolean>;
+  reactions_mode: "all" | "some" | "none"; allowed_reactions: string[];
   created_by: number; member_count: number;
-  members: MemberChatDTO[];
+  members: MemberChatDTO[];        // до 11 активных участников по возрастанию user_id
 }
 interface ListChats {   // ответ GET /chats/ — курсорная пагинация, has_next — реальное поле
   has_next: boolean;
@@ -1211,12 +1238,13 @@ interface ListChats {   // ответ GET /chats/ — курсорная паг�
 interface ReadDetail { last_read_message_seq: number; last_read_at: string }
 interface ChatPreviewDTO {  // публичная карточка: поиск, резолв @username, превью инвайта
   id: string;
-  type: "group" | "supergroup" | "channel";
+  type: "favorites" | "direct" | "group" | "supergroup" | "channel";
   name: string | null; description: string | null;
   username: string | null;
   avatar_s3_key: string | null; avatar_url: string | null;
   avatars: Record<"32"|"64"|"256"|"512", Record<"jpg"|"webp", string>>;
   is_public: boolean;
+  join_by_request: boolean;
   member_count: number;
   is_member: boolean;               // вызывающий уже состоит в чате (и не забанен)
 }
@@ -1247,7 +1275,7 @@ interface ChatPreviewDTO {  // публичная карточка: поиск, 
 
 ⚠️ **Оба поля отдаёт только `GET /chats/`.** В ответе `POST /chats/` и `PATCH /chats/{id}/`
 они придут `null`/`[]` — там `ChatDTO` собирается из только что записанной модели чата. Для
-`GET /chats/{chat_id}/` они не нужны: `ChatDetailDTO` и так отдаёт полный список `members`.
+`GET /chats/{chat_id}/` используйте `ChatDetailDTO.members` как превью. Для полного списка — `/members/`.
 
 ⚠️ **`peer.user_id` есть всегда, остальные поля профиля — нет.** Профиль в модуле чатов это
 проекция, которую наполняет консьюмер по `profiles.profile.created/updated`; доставка
@@ -1343,10 +1371,7 @@ interface MemberPresenceDTO { user_id: number; is_online: boolean }
 
 ⚠️ `presence` — **отдельный массив**, а не поле внутри `members`. Клиент сам джойнит по `user_id`; отсутствие записи трактовать как offline.
 
-⚠️ **Забаненные участники по-разному видны в разных эндпоинтах** (несогласованность в текущей реализации, не архитектурное решение):
-- `GET /chats/{chat_id}/members/` (постраничный список, `ChatRepository.get_chat_members`) **полностью исключает** забаненных участников — и бессрочно, и временно. Такие пользователи просто не попадут в список, а не придут с `is_banned: true`.
-- `GET /chats/{chat_id}/` (`ChatDetailDTO.members`, через `get_by_id(with_members=True)`) отдаёт **всех** участников без этого фильтра — там забаненные будут присутствовать с `is_banned: true`.
-- Тот же фильтр применяется к `GET /chats/` — если текущий пользователь сам забанен (перманентно или временно) в каком-то чате, этот чат **пропадёт из его собственного списка чатов** до истечения/снятия бана, без какой-либо отдельной пометки.
+`GET /chats/{chat_id}/members/` и `ChatDetailDTO.members` возвращают активных участников. Карточка чата включает до 11 участников по возрастанию `user_id`: репозиторий запрашивает `limit + 1`, а карточка возвращает всю выборку. Для просмотра всех участников используйте курсорный `/members/`. Забаненный пользователь теряет доступ к карточке, а чат исчезает из его `GET /chats/` до снятия или истечения бана.
 
 Ошибки: `403 NOT_CHAT_MEMBER/CHAT_ACCESS_DENIED`, `404 NOT_FOUND_CHAT`, `409 ALREADY_CHAT_MEMBER`, `400 MEMBER_LIMIT_EXCEEDED`, `400 TOO_LONG_CHAT_ROLE_NAME`.
 
@@ -1397,7 +1422,7 @@ interface MemberPresenceDTO { user_id: number; is_online: boolean }
 
 ⚠️ **`message_type` расширен**: добавлены `"voice"` и `"video_note"`. Для голосового нужно передать `message_type: "voice"` **и** `upload_tokens` со слотом, запрошенным с `attachment_type: "voice"` (см. 5.5).
 
-**`Idempotency-Key`** (необязательный заголовок при отправке **и пересылке** сообщения — `POST /messages/`, `POST /messages/forward/` и `POST /messages/forward_many/`): результат кэшируется в Redis на **86 400 сек (24 часа)**; повторный запрос с тем же ключом вернёт закэшированный `MessageDTO` первой отправки. Ключ действует в пределах пары «пользователь + чат» и отдельно для отправки и пересылки. Если предыдущий запрос с тем же ключом ещё обрабатывается (lock на 30 сек) — `409 IDEMPOTENCY_CONFLICT`. Рекомендуется всегда генерировать UUID на клиенте перед отправкой (важно для сценария "нет сети → повтор при реконнекте", чтобы не задублировать сообщение).
+**`Idempotency-Key`** (необязательный заголовок при отправке **и пересылке** сообщения — `POST /messages/`, `POST /messages/forward/` и `POST /messages/forward_many/`): успешный ответ кэшируется на **24 часа**. Повтор с тем же ключом возвращает исходный `MessageDTO` или `ForwardedMessagesDTO`. Ключ привязан к пользователю, целевому чату и отдельной операции (`send`, `forward`, `forward_many`). Сервер не сравнивает тела повторных запросов. Если предыдущий запрос с тем же ключом ещё обрабатывается (lock на 30 сек) — `409 IDEMPOTENCY_CONFLICT`. Рекомендуется всегда генерировать UUID на клиенте перед отправкой (важно для сценария "нет сети → повтор при реконнекте", чтобы не задублировать сообщение).
 
 ```ts
 interface MessageDTO {
@@ -1517,7 +1542,7 @@ interface MessageSearchItemDTO {
   message: MessageDTO;            // тот же MessageDTO, что и в 5.4
   chat: {                         // превью чата, чтобы отрисовать строку результата
     id: string;
-    type: "direct" | "group" | "supergroup" | "channel";
+    type: "favorites" | "direct" | "group" | "supergroup" | "channel";
     name: string | null;
     avatar_url: string | null;    // presigned, TTL 300 сек
     avatar_s3_key: string | null;
@@ -1623,9 +1648,9 @@ Array<{
 ```ts
 // Request — ConfirmAttachmentUploadRequest
 { upload_tokens: string[] }   // 1..11 элементов, те же токены из шага 1
-// Response 202 Accepted, пустое тело — обработка асинхронная (fire-and-forget)
+// Response 202 Accepted с JSON null — обработка файла выполняется в фоне
 ```
-После `202` бэкенд в фоне валидирует реальное содержимое файла, готовит производные и переводит статус `pending → success` (или `error`). Готовность отслеживается через WS-событие `attachment_success` (раздел 7.4) — в его `payload.tokens` попадут завершённые `upload_token`. Отдельного WS-события на ОШИБКУ обработки в протоколе нет — для проверки неудачи ориентируйтесь на `attachment_status: "error"` после отправки сообщения.
+После `202` бэкенд в фоне валидирует реальное содержимое файла, готовит производные и переводит статус `pending → success` (или `error`). Готовность отслеживается через WS-событие `attachment_success` (раздел 6.4) — в его `payload.tokens` попадут завершённые `upload_token`. Отдельного WS-события на ОШИБКУ обработки в протоколе нет — для проверки неудачи ориентируйтесь на `attachment_status: "error"` после отправки сообщения.
 
 Что делает фоновая обработка (`ProccessAttachmentsCommandHandler` → `AttachmentMediaProcessor`), по типам:
 
@@ -1696,7 +1721,7 @@ interface LiveKitParticipantsDTO { identity: string; name: string; state: number
 
 #### 5.7.1 Эндпоинты
 
-Базовый префикс: `/chats/{chat_id}/messages/{message_id}/reactions`
+Пути в таблице начинаются с `/chats/{chat_id}/messages/{message_id}`.
 
 | Метод | Путь | Rate limit | Request | Response |
 |---|---|---|---|---|
@@ -1767,7 +1792,7 @@ interface MessageReactionsDTO {
 - `reactions_mode: "all" | "some" | "none"` (по умолчанию `"all"`);
 - `allowed_reactions: string[]` — белый список эмодзи, применяется при `mode = "some"`.
 
-Меняются через `PATCH /chats/{chat_id}/` (`chat:update`), поля `reactions_mode`, `allowed_reactions`. Изменение уходит в `chat_updated`.
+Меняются через `PATCH /chats/{chat_id}/` (`chat:update`), поля `reactions_mode`, `allowed_reactions`. Фактические настройки доступны в `ChatDTO` из списка чатов или ответа на изменение. Текущий обработчик карточки `ChatDetailDTO` оставляет значения по умолчанию (`all` и `[]`). Изменение уходит в `chat_updated`.
 
 #### 5.7.6 WS-событие
 
@@ -1978,7 +2003,7 @@ interface JoinRequestsDismissedDTO { declined: number }  // сколько за�
 
 ### 5.9 Публичное имя (`@username`) и поиск публичных чатов
 
-Публичной группе, супергруппе или каналу можно дать имя — по нему чат находят и открывают.
+Публичному чату, кроме `direct`, можно дать имя и открыть его по `@username`. Поиск по списку публичных чатов ограничен группами, супергруппами и каналами.
 
 - **`PUT /chats/{chat_id}/username/` `{ username }`** → `200 ChatDTO`. Нужно право `chat:update`.
   Правила: 5–32 символа, латиница, цифры и `_`, начинается с буквы, не кончается на `_`;
@@ -2153,10 +2178,10 @@ WS  {BASE_URL}/api/v1/chats/ws/?token=<access_token>
 
 Для Flutter практичнее всего — **query-параметр** (пакет `web_socket_channel` не всегда легко даёт слать кастомные заголовки на всех платформах, а query-параметр работает везде одинаково).
 
-Токена нет/невалиден → сервер закрывает соединение кодом **1008** ("missing token") ещё ДО `websocket.accept()` — то есть это будет просто разрыв соединения на этапе handshake, без единого JSON-сообщения.
+Без токена сервер отклоняет handshake ещё до `websocket.accept()` (`1008`, `missing token` со стороны сервера). Проверка переданного JWT также выполняется до `accept()`. При отклонённом handshake клиент может получить HTTP-ошибку соединения вместо WebSocket-кадра закрытия.
 
 **Доп. query-параметры при подключении:**
-- `device_id` (строка, опционально) — если не передан, берётся из JWT или подставляется `"unknown"`.
+- `device_id` (строка, опционально) — используется, если в JWT нет непустого `did`. Запасное значение — `"unknown"`.
 - `initial_chat_id` + `initial_last_seq` (опционально, **оба сразу или ни одного**) — если переданы, сразу после `ws.ready` сервер сам выполнит `subscribe` на этот чат с этим `last_seq`, экономя один round-trip при "открыл чат → сразу открыл экран сообщений".
 
 Пример полного URL: `wss://api.example.com/api/v1/chats/ws/?token=eyJhbGciOi...&initial_chat_id=550e8400-...&initial_last_seq=42`
@@ -2165,7 +2190,7 @@ WS  {BASE_URL}/api/v1/chats/ws/?token=<access_token>
 
 ### 6.2 Жизненный цикл соединения и heartbeat
 
-1. Сразу после установки соединения сервер шлёт `ws.ready` (см. 6.3).
+1. Сразу после установки соединения сервер шлёт `ws.ready` (см. 6.4).
 2. Каждые `heartbeat_interval` секунд (по умолчанию **30**) сервер сам присылает `{"type": "ws.ping", "connection_id": "...", "ts": "..."}`.
 3. Клиент должен отвечать **любым** валидным сообщением (в идеале `{"op": "pong"}`) не реже, чем раз в `heartbeat_timeout` секунд (по умолчанию **75**) — иначе сервер закроет соединение кодом **1001** ("heartbeat timeout"). Практически: любое сообщение от клиента (включая `subscribe`/`ping`/что угодно) продлевает таймаут, но для чистоты протокола лучше явно отвечать `pong` на каждый `ws.ping`.
 4. Максимум **2 одновременных соединения** на пользователя (`WS_MAX_CONNECTIONS_PER_USER=2`). Третье подключение вызовет закрытие **самого старого** соединения кодом **1012** ("connection limit exceeded"). Это значит: если пользователь открывает приложение на третьем устройстве/вкладке, где-то на другом устройстве WS отвалится — стоит реализовать авто-реконнект с обработкой этого кода.
@@ -2250,7 +2275,7 @@ interface DeliveryDTO {
 ```
 
 Клиент получает фрейм без блока `delivery` — gateway разворачивает конверт и шлёт
-`{ type, channel, payload, ts, enqueued_at }`.
+`{ type, channel, payload, ts, enqueued_at }`. Gateway добавляет `enqueued_at` (ISO 8601) к кадрам при постановке в очередь соединения, в том числе к служебным кадрам.
 
 ⚠️ Доставка **at-least-once** (Redis Streams + xautoclaim переподхватывает записи упавшего
 gateway), поэтому один и тот же кадр может прийти дважды — дедуплицируйте по
@@ -2273,7 +2298,7 @@ gateway), поэтому один и тот же кадр может прийт�
 | `typing_start` | Участник печатает/записывает/отправляет | `{ user_id, action, expires_in }` — `action` из `TypingAction` (6.3), `expires_in` = 6 | `null`. **Эфемерное** — см. ниже |
 | `typing_stop` | Участник прислал `cancel` | `{ user_id }` | `null`. **Эфемерное** |
 | `member_joined` | Новый участник добавлен/вступил | `{ user_id, role_id }` | `null` |
-| `member_left` | Участник вышел сам | `{ user_id }` | `null` |
+| `member_left` | Участник вышел сам | `{ target_user_id }` | `null` |
 | `member_kick` | Участника кикнули | `{ target_user_id, requester_id }` | `null` |
 | `member_banned` | Участника забанили/разбанили | `{ target_user_id, requester_id, ban }` — `ban: true` бан, `false` разбан | `null` |
 | `member_muted` | Модераторский мьют поставлен/снят | `{ target_user_id, requester_id, mute, muted_until }` — `mute: false` снятие, `muted_until` ISO или `null` | `null` |
@@ -2331,7 +2356,7 @@ gateway), поэтому один и тот же кадр может прийт�
 
 1. Установить соединение с `?token=...`. Слушать `ws.ready`, сохранить `heartbeat_interval`/`heartbeat_timeout`.
 2. На каждый экран чата — слать `{"op": "subscribe", "chat_id": "...", "last_seq": <последний известный seq из локального кэша>}`.
-3. При получении `new_message`/`message_edited` — брать готовое сообщение из `payload.message`. Для остальных доменных событий (`message_deleted`, `messages_read`, `member_*`, `chat_*`) `payload.message` = `null`, а всё нужное лежит в дельте `payload.event` (см. 6.4) — рефетч не нужен. Для `reaction_update` — брать `payload.reaction` (компактный снимок групп, см. 5.6.6). Любое доменное событие дедуплицировать по `payload.event_id`: доставка at-least-once.
+3. При получении `new_message`/`message_edited` — брать готовое сообщение из `payload.message`. Для остальных доменных событий (`message_deleted`, `messages_read`, `member_*`, `chat_*`) `payload.message` = `null`, а всё нужное лежит в дельте `payload.event` (см. 6.4) — рефетч не нужен. Для `reaction_update` — брать `payload.reaction` (снимок групп, см. 5.7.6). Любое доменное событие дедуплицировать по `payload.event_id`: доставка at-least-once.
 4. На `ws.ping` отвечать `{"op": "pong"}`.
 5. При разрыве соединения — переподключиться с экспоненциальным backoff, затем отправить `resume` с курсорами по всем открытым в UI чатам (≤20).
 6. При закрытии с кодом `1012` — значит открыто больше 2 соединений на аккаунт; просто переподключиться нормально (не ошибка, а следствие лимита).
@@ -2341,16 +2366,16 @@ gateway), поэтому один и тот же кадр может прийт�
 
 ## 7. Уведомления
 
-⚠️ Модуль полностью отсутствовал в предыдущей версии документа. Пути — `/devices` и `/notifications` (не вложены друг в друга).
+Регистрация push-токена доступна через `/devices/`, работа со списком уведомлений — через `/notifications/`.
 
 ### 7.1 Регистрация устройства для push
 
 **`POST /devices/`** 🔒
 ```ts
 // Request (CreateUserDeviceRequest)
-{ platform: "IOS" | "WEB" | "ANDROID"; token: string; device_name: string }
+{ platform: "ANDROID" | "IOS" | "WINDOWS" | "LINUX"; token: string; device_name: string }
 ```
-`token` — это токен FCM/APNs устройства. **Response `201`**, тело пустое.
+`token` — регистрационный токен FCM. Сервер связывает его с пользователем и устройством из access-токена. Ответ `201` с JSON `null`. Повторная регистрация активного токена возвращает `400 ALREADY_EXIST_DEVICE_TOKEN`, а неактивный токен можно активировать повторной регистрацией.
 
 ### 7.2 Список уведомлений
 
@@ -2376,21 +2401,21 @@ interface NotificationDTO {
 
 ### 7.4 Отметить прочитанным
 
-**`PATCH /notifications/{notification_id}/read/`** 🔒 — Request: `{ is_read: boolean = true }` (можно и снять отметку, передав `false`). Response `200`, тело пустое. Ошибки: `403 NOTIFICATION_ACCESS_DENIED`, `404 NOT_FOUND_NOTIFICATION`.
+**`PATCH /notifications/{notification_id}/read/`** 🔒 — Request: `{ is_read: boolean = true }` (можно и снять отметку, передав `false`). Ответ `200` с JSON `null`. Ошибки: `403 NOTIFICATION_ACCESS_DENIED`, `404 NOT_FOUND_NOTIFICATION`.
 
-**`PATCH /notifications/read_all/`** 🔒 ⚠️ — Response `200`, тело — **голое число** (не объект!), например `7` — количество отмеченных уведомлений.
+**`PATCH /notifications/read_all/`** 🔒 — отмечает все уведомления пользователя прочитанными. Ответ `200` с JSON `null`. Актуальный счётчик можно получить через `GET /notifications/unread_count/`.
 
 
 ## 8. Сводка ролей и прав
 
-Три независимые системы ролей в проекте — не путать между собой: системные роли auth (раздел 3.16), роли участников чата (8.1), роли участников проекта (8.2). Все три идентифицируются разными числовыми id в разных таблицах.
+Системные роли auth (3.16, 8.2) и роли участников чата (8.1) хранятся отдельно и используют собственные идентификаторы.
 
 ### 8.1 Роли чата (`ChatRolesEnum`) — полная матрица прав
 
 | Право \ Роль | owner (id=1) | admin (id=2) | editor (id=3) | direct (id=4) | member (id=5) | viewer (id=6) |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|
 | `chat:delete` | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `chat:update` | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ |
+| `chat:update` | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
 | `chat:get` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `member:invite` | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
 | `member:kick` | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
@@ -2408,21 +2433,21 @@ interface NotificationDTO {
 | `channel:publish` | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ |
 | `channel:edit` | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ |
 | `channel:manage_subscribers` | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
-| `slowmode:bypass` | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ |
+| `slowmode:bypass` | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ |
 | `call:join` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `call:mute_member` | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
-| `call:end` | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
+| `call:end` | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ |
 
 `role_id=4` ("direct") — специальная роль для участников личных (1:1) чатов, назначается обоим при создании direct-чата. При создании group/supergroup создатель получает `role_id=1` (owner), остальные добавленные — `role_id=5` (member) по умолчанию. При создании channel создатель получает `role_id=1`, остальные — `role_id=6` (viewer, "подписчик"). Значение по умолчанию для `AddMemberRequest.role_id` — `5`.
 
-Значения из `chat.permissions` (поле `ChatDTO.permissions`) — это **override-словарь на уровне самого чата** (задаётся при создании/обновлении чата, см. `CreateChatRequest.permissions`/`UpdateChatRequest.permissions`), плюс у каждого участника есть свой `MemberChatDTO.permissions_overrides` — персональный override поверх роли. Итоговое право = роль → override чата → персональный override участника (более специфичный побеждает; конкретный порядок слияния решает `ChatAccessService` на бэкенде).
+Базовые права участника вычисляются из роли с учётом `MemberChatDTO.permissions_overrides`. Для отправки сообщения сервер дополнительно проверяет бан, модераторский мьют и настройки чата. При `admin_only=true` нужны права сотрудника чата или `message:send_admin_only`. `chat.permissions["message:send"]=false` запрещает отправку участникам вне администрации чата. Глобальное право `chat:update` даёт обход этих проверок в `ChatAccessService`.
 
 ### 8.2 Системные роли (auth) — см. также раздел 3.16
 
 | Роль | `security_level` | Ключевая особенность |
 |---|---|---|
-| `super_admin` | 10 | Обходит вообще все проверки прав (`is_system_user`) |
-| `system_admin` | 9 | Управление пользователями/ролями, без `system:*`-полного доступа |
+| `super_admin` | 10 | Проходит проверки системного `check_permission` |
+| `system_admin` | 9 | Проходит проверки системного `check_permission`, как и `super_admin` |
 | `user` | 1 | Роль по умолчанию, без специальных прав — обычный пользователь приложения |
 
 
@@ -2433,22 +2458,22 @@ interface NotificationDTO {
 ### 9.1 HTTP-слой
 
 - Использовать `dio` (не голый `http`) — нужны интерцепторы для refresh-логики и единообразной обработки ошибок.
-- **Базовый интерцептор путей**: всегда добавлять `/` в конец пути перед отправкой (или просто дисциплинированно писать пути с `/` в конце во всех местах кода — `redirect_slashes=False` не прощает ошибок).
-- **Интерцептор ошибок**: разбирать `error.response.data` по схеме раздела 2 — сначала проверить `statusCode == 429` (формат `{detail: "..."}`), иначе читать `data['error']['code']`, `data['error']['message']`, `data['error']['detail']`. `code == "VALIDATION"` → `detail` это список, `code` — что угодно другое → `detail` это объект (может быть `null`).
-- **Refresh-интерцептор**: поскольку access-токен живёт всего 5 минут, реализовать `QueuedInterceptorsWrapper` в `dio`, который на `401`/`400 EXPIRED_TOKEN` сам вызывает `POST /auth/refresh/`, получает новый `access_token` и повторяет исходный запрос. Использовать очередь (mutex/lock), чтобы при параллельных запросах не улетело несколько одновременных `refresh` подряд.
-- **`POST /auth/login/`** — отправлять как `FormData`/`application/x-www-form-urlencoded` с полями `username`+`password`, НЕ как JSON.
+- Используйте точные пути. Завершающий `/` нужен у маршрутов `/api/v1` (см. 1.1).
+- Разбирайте `body.error.code`, `body.error.message` и `body.error.detail`. У `VALIDATION` в `detail` приходит массив. При `429 TOO_MANY_REQEST` учитывайте `error.detail.RetryAfter`, при `SLOW_MODE_LIMIT` и `JOIN_REQUEST_RETRY_LATER` — `error.detail.retry_after`. Для стандартных ошибок маршрутизации используйте `body.detail`.
+- На `400 EXPIRED_TOKEN` у защищённого запроса выполните `POST /auth/refresh/` и повторите исходный запрос один раз. Все запросы должны ждать одного refresh. Если он завершился ошибкой недействительной или отозванной сессии, предложите войти заново.
+- **`POST /auth/login/`** — отправляйте поля формы `username` и `password` с `Content-Type: application/x-www-form-urlencoded`. Используйте стабильный `device_id` для каждого клиента (3.3).
 
 ### 9.2 Refresh-токен и cookies — разница между платформами
 
 Сервер выставляет `refresh_token` как `HttpOnly + Secure + SameSite=Strict` cookie, без явного `max-age` (сессионная cookie по атрибутам, хотя токен внутри логически живёт 60 дней).
 
 - **Android/iOS (мобильное приложение через `dio`)**: подключить `dio_cookie_manager` + `cookie_jar` (`PersistCookieJar`, чтобы cookie переживала перезапуск приложения — иначе, будучи "сессионной", она может не сохраниться между запусками некоторыми реализациями jar). `Secure=true` требует, чтобы `BASE_URL` был `https://` — на локальной разработке через `http://` cookie может не долететь до сервера/не сохраниться в некоторых http-клиентах, которые уважают этот флаг. Уточнить у бэкенд-команды тестовый HTTPS-адрес или использовать `Secure`-совместимый локальный прокси (например через `ngrok`/самоподписанный сертификат), либо попросить временно отключить `Secure` на деве.
-- **Flutter Web**: браузер сам управляет cookie по правилам `SameSite=Strict` — если фронтенд крутится на другом домене/порте, чем API, куки **не будет отправляться** при кросс-доменных запросах, и `POST /auth/refresh/` перестанет работать в принципе. Для веб-сборки нужно либо разместить фронт и API на одном домене (например, API под `/api` того же origin через reverse-proxy), либо держать в уме, что на вебе `refresh` может не работать "из коробки" при разнесённых доменах — это архитектурное решение нужно согласовать с бэкенд-командой (например, включить `BACKEND_CORS_ORIGINS` + `allow_credentials=True`, что уже сделано на бэке, но `SameSite=Strict` всё равно блокирует большинство кросс-сайтовых сценариев в современных браузерах).
+- **Flutter Web.** Браузер управляет `HttpOnly` cookie сам. Для запросов к другому origin в рамках того же сайта нужны запросы с credentials и разрешённый origin в `BACKEND_CORS_ORIGINS`. `SameSite=Strict` исключает отправку cookie при запросах с другого сайта.
 
 ### 9.3 Пагинация — два разных паттерна
 
-1. **Обычные списки** (`PageResult<T>`) — считать `has_next`/`total_pages` вручную на клиенте по `total`/`page`/`page_size`. Использовать для: профилей, проектов, позиций, заявок, ролей/прав auth, ролей проекта, сессий, пользователей, уведомлений.
-2. **Курсорные списки чатов** (`ListChats`, `MessagesDTO`, `ListMembers`) — `has_next` уже готовое поле; для следующей "страницы" использовать `next_chat_id`/`next_date`, `next_cursor`, `next_user_id` соответственно, не `page`.
+1. **Обычные списки** (`PageResult<T>`) — считать `has_next`/`total_pages` вручную на клиенте по `total`/`page`/`page_size`. Использовать для: профилей и их фото, административных списков ролей, прав, сессий и пользователей, уведомлений.
+2. **Курсорные списки** (`ListChats`, `MessagesDTO`, `ListMembers`) — `has_next` уже готовое поле; для следующей "страницы" использовать `next_chat_id`/`next_date`, `next_cursor`, `next_user_id` соответственно. Для `/contacts/` используйте `next_contact_id` (4.8).
 
 ### 9.4 Загрузка файлов — общий механизм, но детали разные
 
@@ -2470,24 +2495,24 @@ interface NotificationDTO {
 - Подключаться на `wss://{host}/api/v1/chats/ws/?token=<access>` — токен обновлять при реконнекте (использовать актуальный access-токен на момент подключения, не кэшировать старый).
 - Отдельный сервис-синглтон с очередью команд, стейт-машиной `connecting → ready → subscribed(chat_id)*`, и обработкой всех кодов закрытия (`1001` heartbeat timeout, `1008` bad/missing token, `1012` connection limit) с авто-реконнектом и `resume`.
 - Хранить `Map<chatId, lastSeq>` локально (например в стейте Riverpod/Bloc или простой персистентный кэш) — использовать для `subscribe.last_seq` и для формирования `resume.cursors` (не больше 20 ключей за раз — если открытых чатов в кэше больше, слать только самые "горячие"/недавно посещённые).
-- Помнить, что `new_message`/`message_edited`/`message_deleted` — это **уведомления, не данные**. Дизайн стора сообщений должен уметь: (a) оптимистично добавлять своё отправленное сообщение сразу после успешного REST-ответа `POST /messages/`, (b) при чужом `new_message` — либо дозапросить сообщение по id, либо просто рефетчить хвост через `GET /messages/`.
+- Сохраняйте `payload.message` из `new_message` и `message_edited`, а в `message_deleted` удаляйте локальную запись по `payload.event.message_id`. Объединяйте результаты REST и WS по `MessageDTO.id` и дедуплицируйте события по `payload.event_id`. Пропущенные сообщения можно получить через `ws.history` или REST.
 
 ### 9.6 Разграничение прав в UI
 
 Строить видимость кнопок (пригласить/кикнуть/забанить/удалить чат и т.п.) на основе:
-- Для чата: `MemberChatDTO.permissions_overrides` текущего пользователя, объединённый с матрицей роли (раздел 8.1) и `chat.permissions`.
+- Для чата: роль участника и `MemberChatDTO.permissions_overrides` с учётом дополнительных условий из 8.1.
 - Для системных админ-функций (управление пользователями/ролями): требуемые права из таблиц разделов 3.10–3.14 — если у пользователя нет системной роли с этими правами, соответствующие экраны/пункты меню не показывать вовсе.
 
 ### 9.7 Чек-лист перед тем, как считать интеграцию готовой
 
-- [ ] Все пути заканчиваются на `/`
+- [ ] Пути `/api/v1` заканчиваются на `/`
 - [ ] `login` отправляется как form-urlencoded с полями `username`/`password`
-- [ ] Ошибки читаются из `body.error.code`, кроме 429 (`body.detail`)
+- [ ] Ошибки приложения, включая `429 TOO_MANY_REQEST`, читаются из `body.error.code`
 - [ ] Реализован refresh-интерцептор на 5-минутное истечение токена
 - [ ] `has_next`/`total_pages` считаются на клиенте для обычных списков
 - [ ] И аватар, и вложения чата грузятся через presigned PUT, но с разным TTL ссылки (90 сек / 3600 сек) и разным моментом валидации (см. 9.4)
 - [ ] WS обрабатывает все перечисленные в 6.4 типы событий
-- [ ] `new_message`/`message_edited`/`message_deleted` не рендерятся напрямую из WS-payload
+- [ ] `new_message` и `message_edited` обрабатываются по `payload.message`, `message_deleted` — по `payload.event.message_id`
 - [ ] `resume` никогда не отправляется больше чем с 20 курсорами
 - [ ] Учтена структура `avatars` (4 размера × 2 формата, `jpg`/`webp`), а не плоский `{url}` — и у профиля, и у группы/канала (`ChatDTO.avatars`)
 - [ ] `USER_BLOCKED` в личке показывается как «Вы не можете написать этому пользователю», а не как сбой отправки
