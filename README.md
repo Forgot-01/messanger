@@ -1,6 +1,6 @@
 # FastAPI Template
 
-Production-ready модульный монолит на FastAPI: асинхронный SQLAlchemy 2.0, CQRS-style команды/запросы через собственный медиатор, Dependency Injection на [Dishka](https://github.com/reagento/dishka), событийная модель на **transactional outbox + CDC (Postgres WAL → Debezium → Kafka)**, готовые сервисы (кэш, очереди, почта, S3-хранилище, WebSocket-gateway) и полный набор наблюдаемости (Prometheus, Grafana, Loki).
+Production-ready модульный монолит на FastAPI: асинхронный SQLAlchemy 2.1, CQRS-style команды/запросы через собственный медиатор, Dependency Injection на [Dishka](https://github.com/reagento/dishka), событийная модель на **transactional outbox + CDC (Postgres WAL → Debezium → Kafka)**, готовые сервисы (кэш, очереди, почта, S3-хранилище, WebSocket-gateway) и полный набор наблюдаемости (Prometheus, Grafana, Loki).
 
 Вдохновлён [Starter Kit](https://github.com/arctikant/fastapi-modular-monolith-starter-kit).
 
@@ -32,7 +32,7 @@ Production-ready модульный монолит на FastAPI: асинхро�
 | Аутентификация | JWT ([pyjwt](https://pyjwt.readthedocs.io)), Argon2 ([argon2-cffi](https://argon2-cffi.readthedocs.io)), OAuth2 (Google, Yandex, GitHub), RBAC |
 | Логирование | [structlog](https://www.structlog.org/en/stable) |
 | Мониторинг | Prometheus, Grafana, Loki, Vector |
-| Тесты | pytest, pytest-asyncio, [testcontainers](https://testcontainers-python.readthedocs.io) (Postgres, Redis) |
+| Тесты | pytest, pytest-asyncio, [testcontainers](https://testcontainers-python.readthedocs.io) (Postgres, Redis, SeaweedFS) |
 | Линтеры / типы | ruff, mypy, pylint, pre-commit |
 | Инфраструктура | Docker / Docker Compose |
 
@@ -44,7 +44,7 @@ cd fastapi_template
 
 # 1. Переменные окружения
 cp .env.example .env
-# отредактируйте .env: минимум SECRET_KEY, JWT_SECRET_KEY, POSTGRES_*, BROKER_URL
+# заполните параметры Postgres, Kafka, SeaweedFS и ключи приложения в .env
 
 # 2. Docker-сеть (используется всеми docker-compose файлами проекта)
 docker network create app-network
@@ -56,17 +56,20 @@ docker compose up --build
 docker compose -f docker-compose.yaml -f docker-compose.prod.yaml -f docker-compose.monitoring.yml up -d --build
 ```
 
-`docker compose up` поднимает: `db` (Postgres с `infra/postgres/postgresql.conf`), `redis`, `kafka`, `seaweedfs`, `debezium` (Kafka Connect), одноразовый `debezium_connector` (регистрирует CDC-коннектор), одноразовый `migrations` (`alembic upgrade head` + `python -m app.init_data`), а затем `app`, `consumers`, `queue_worker` и `scheduler`.
+`docker compose up` поднимает `db`, `redis`, `kafka`, `seaweedfs`, `seaweedfs_admin`, `debezium` и четыре процесса приложения. Одноразовые сервисы `debezium_connector` и `migrations` регистрируют CDC-коннектор и применяют миграции с начальными данными. Перед первой работой с API убедитесь, что оба завершились успешно (`docker compose ps -a`).
+
+Для локальной проверки входа задайте `USER_IS_ACTIVE=true` в `.env` перед регистрацией тестового пользователя. Для отправки кодов подтверждения настройте SMTP.
 
 После запуска:
 
 - API: <http://localhost:8000>
 - Swagger UI: <http://localhost:8000/docs>
-- OpenAPI JSON: <http://localhost:8000/api/v1/openapi.json> (доступен только в `local`/`testing` окружениях)
+- OpenAPI JSON: <http://localhost:8000/openapi.json>
+- ReDoc: <http://localhost:8000/redoc>
 - Health-check: `GET /health`
-- Метрики Prometheus: `GET /metrics` (у процесса `consumers` — на порту `9002`)
+- Метрики Prometheus: `GET /metrics` (настройки multiprocess и порты — в [Monitoring](#monitoring))
 - Kafka Connect REST API: <http://localhost:8083>
-- SeaweedFS: S3 API <http://localhost:8333>, master UI <http://localhost:9333>, filer <http://localhost:8888>
+- SeaweedFS: S3 API <http://localhost:8333>, master UI <http://localhost:9333>, filer <http://localhost:8888>, admin UI <http://localhost:23646>
 
 Проверить, что CDC-конвейер живой:
 
@@ -82,7 +85,7 @@ curl -s localhost:8083/connectors/outbox-connector/status
 poetry run ruff check ./app
 poetry run mypy ./app
 poetry run pylint app
-pre-commit run --all-files
+poetry run pre-commit run --all-files
 ```
 
 ---
@@ -98,9 +101,9 @@ pre-commit run --all-files
 5. **Доменные события — только через outbox.** `event_bus.publish(model.pull_events())` вызывается **до** `session.commit()`, в той же транзакции. Прямой `broker.send_event(...)`/`send_data(...)` из команды для доменных событий запрещён — см. [Событийная архитектура](#событийная-архитектура-outbox--wal--debezium).
 6. **Реакция на событие — это FastStream-подписчик**, а не in-process обработчик. Подписчик обязан быть идемпотентным через `EventIdempotencyGuard`, а его топик и `group_id` — лежать в `config.py` модуля.
 7. **Фильтрация и пагинация — через `app.core.filters`.** Не пишите вручную `WHERE`/`LIMIT/OFFSET` в репозиториях — создавайте `XxxFilter(BaseFilter)` и используйте `find_by_filter`.
-8. **Доступ — через зависимости и RBAC-менеджер.** Аутентификация — аннотациями из `app/auth/deps.py`; проверка прав — `rbac_manager.check_permission(...)` первой строкой хендлера или отдельной FastAPI-зависимостью. Никаких `if user.role == ...` внутри бизнес-логики.
+8. **Доступ — через зависимости и RBAC-менеджер.** Аутентификация — аннотациями из `app/auth/deps.py` и `app/core/services/auth/depends.py`; проверка прав — `rbac_manager.check_permission(...)` первой строкой хендлера или отдельной FastAPI-зависимостью. Никаких `if user.role == ...` внутри бизнес-логики.
 9. **Модели наследуют `BaseModel` (+ миксины).** Новая модель обязательно регистрируется в `app/core/models.py`, иначе Alembic её не увидит.
-10. **Придерживайтесь соглашений по именованию** из раздела [«Соглашения по именованию»](#3-соглашения-по-именованию) (`CreateArticle`, `GetListArticles`, `ArticleFilter`, `ArticleRepository`, событие `module.entity.action`).
+10. **Придерживайтесь соглашений по именованию** из раздела [«Соглашения по именованию»](#3-соглашения-по-именованию) (`RegisterCommand`, `GetListUserQuery`, `UserFilter`, `UserRepository`, событие `auth.user.created`).
 11. **Каждое изменение бизнес-логики сопровождается тестом** в `tests/` (unit — без БД/Docker, integration — с `testcontainers`, по аналогии с `tests/auth`).
 12. **Код обязан проходить `ruff`, `mypy` и `pylint`** — используйте существующие конфиги (`.ruff.toml`, `mypy.ini`, `.pylintrc`), не отключайте правила без крайней необходимости.
 13. **Не добавляйте новые зависимости/сервисы «по умолчанию».** Если задачу можно решить существующими (`CacheRepository`, `QueueService`, `StorageService`, `BaseMailService`, `BaseMessageBroker`, `IdempotencyStore`) — используйте их, а не новую библиотеку.
@@ -125,6 +128,7 @@ pre-commit run --all-files
   - [Security](#security)
     - [Аутентификация в роутере](#аутентификация-в-роутере)
     - [RBAC внутри Query/Command-хендлеров](#rbac-внутри-querycommand-хендлеров)
+    - [Токены и сессии](#токены-и-сессии)
     - [OAuth Authentication](#oauth-authentication)
   - [Filter System](#filter-system)
   - [Событийная архитектура: Outbox + WAL + Debezium](#событийная-архитектура-outbox--wal--debezium)
@@ -135,6 +139,8 @@ pre-commit run --all-files
     - [Идемпотентность](#7-идемпотентность)
     - [Очистка outbox](#8-очистка-outbox)
     - [Гарантии и следствия](#гарантии-и-следствия)
+    - [Настройки](#настройки)
+    - [Состояние коннектора](#состояние-коннектора)
     - [Чек-лист нового события](#чек-лист-нового-события)
   - [Core Services](#core-services)
     - [Кэширование (CacheRepository)](#кэширование-cacherepository)
@@ -166,12 +172,11 @@ pre-commit run --all-files
 messanger/
 ├── migrations/          # Alembic migrations
 ├── infra/
-│   ├── debezium/outbox-connector.json   # Конфиг CDC-коннектора (регистрируется автоматически)
-│   ├── postgres/postgresql.conf         # wal_level=logical, слоты репликации
-│   └── livekit/
+│   ├── debezium/outbox-connector.json   # Конфиг CDC-коннектора
+│   ├── postgres/postgresql.conf       # wal_level=logical, слоты репликации
+│   └── seaweedfs/                     # S3-хранилище
 ├── monitoring/          # Grafana / Loki / Vector / Prometheus
 ├── nginx/               # Reverse-proxy конфиги
-├── loadtests/           # Нагрузочные сценарии
 ├── tests/               # unit + integration (testcontainers)
 ├── app/
 │   ├── main.py          # Entrypoint FastAPI (HTTP + WebSocket)
@@ -180,7 +185,7 @@ messanger/
 │   ├── pre_start.py     # Retry-проверка доступности БД
 │   ├── init_data.py     # Первичные данные (роли)
 │   ├── core/            # Инфраструктура
-│   │   ├── api/         # builder, rate_limiter, schemas, filter_mapper, utils
+│   │   ├── api/         # builder, rate_limiter, idempotency, schemas, filter_mapper, utils
 │   │   ├── commands.py  # BaseCommand / BaseCommandHandler
 │   │   ├── queries.py   # BaseQuery / BaseQueryHandler
 │   │   ├── configs/     # AppConfig, BaseConfig, SMTP-конфиг
@@ -188,13 +193,13 @@ messanger/
 │   │   ├── db/          # base_model, repository (+CacheRepository), session, convertor
 │   │   ├── di/          # Dishka-контейнер и инфраструктурные провайдеры
 │   │   ├── events/      # BaseEvent, EventRegistry, BaseEventBus, MediatorEventBus
-│   │   ├── outbox/      # model, repository, serializer, task (очистка), metrics
+│   │   ├── outbox/      # model, repository, serializer, task (очистка)
 │   │   ├── filters/     # base, condition, sort, pagination, loading_strategy
 │   │   ├── log/         # structlog
 │   │   ├── mediators/   # Реестры команд и запросов
 │   │   ├── message_brokers/  # BaseMessageBroker + KafkaMessageBroker
 │   │   ├── middlewares/      # ContextMiddleware, LoggingMiddleware
-│   │   ├── services/    # auth (JWT, RBAC-порт), mail, media, queues, storage, idempotency
+│   │   ├── services/    # auth (JWT, RBAC-порт), mail, media, queues, storage
 │   │   ├── websocket/   # WS-gateway: manager, presence, keys, dtos
 │   │   ├── metrics.py   # Prometheus-метрики WS и доставки
 │   │   ├── models.py    # Центральный импорт всех ORM-моделей (для Alembic)
@@ -208,11 +213,10 @@ messanger/
 │       ├── dtos/        # Внутренние DTO (UserDTO, AuthUserJWTData, …)
 │       ├── schemas/     # Pydantic request / response схемы
 │       ├── filters/     # UserFilter, RoleFilter, …
-│       ├── models/      # User, Role, Permission, Session, OAuthAccount (+ доменные события)
+│       ├── models/      # User, Role, Permission, Device, Session, OAuthAccount (+ доменные события)
 │       ├── repositories/  # Data access (SQLAlchemy + Redis)
 │       ├── routes/v1/   # auth, user, roles, permissions, sessions
-│       ├── services/    # jwt, hash, session, cookie_manager, device, rbac, oauth_*
-│       ├── events/      # Обработчики доменных событий модуля
+│       ├── services/    # jwt, hash, session, cookie_manager, username, rbac, oauth_*
 │       ├── emails/      # Шаблоны писем и HTML-вьюхи
 │       ├── config.py    # AuthConfig (JWT TTL, OAuth, USER_TOPIC)
 │       ├── deps.py      # CurrentUserModel, ActiveUserModel, AuthCurrentUserJWTData
@@ -240,18 +244,15 @@ messanger/
 
 - `app.core.db.base_model.BaseModel` — базовый класс для всех моделей, наследует `sqlalchemy.orm.DeclarativeBase`. Держит буфер доменных событий: `register_event()` / `pull_events()` (см. [Событийная архитектура](#событийная-архитектура-outbox--wal--debezium)).
 - `app.core.db.base_model.DateMixin` — добавляет поля `created_at` и `updated_at`.
-- `app.core.db.base_model.SoftDeleteMixin` — «мягкое» удаление через поле `deleted_at`. Предоставляет `select_not_deleted()` classmethod и `soft_delete()` / `is_deleted()`.
+- `app.core.db.base_model.SoftDeleteMixin` — «мягкое» удаление через поле `deleted_at`. Предоставляет `select_not_deleted()` classmethod и `soft_delete()` и свойство `is_deleted`.
 - Все модели должны быть импортированы в `app/core/models.py`, чтобы Alembic их видел.
 - Репозитории наследуют `IRepository[Model]` (`app/core/db/repository.py`); чтение списков идёт через `find_by_filter(model, filters)` → `PageResult[Model]`.
 
 ```python
-from app.core.db.base_model import BaseModel, DateMixin, SoftDeleteMixin
+from app.auth.models.user import User
 
-class Post(BaseModel, DateMixin, SoftDeleteMixin):
-    __tablename__ = "posts"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    title: Mapped[str] = mapped_column(String(255))
+# SELECT пользователей, для которых deleted_at IS NULL
+stmt = User.select_not_deleted()
 ```
 
 ---
@@ -271,7 +272,7 @@ class Post(BaseModel, DateMixin, SoftDeleteMixin):
 - `schemas/<entity>/requests.py` — входящие Pydantic-схемы с методом `to_<entity>_filter() -> Filter`
 - `schemas/<entity>/responses.py` — исходящие схемы
 
-Пример схемы запроса со встроенной конвертацией в фильтр:
+Сокращённый пример `GetUsersRequest` со встроенной конвертацией в фильтр.
 
 ```python
 class GetUsersRequest(BaseModel):
@@ -284,8 +285,11 @@ class GetUsersRequest(BaseModel):
     def to_user_filter(self) -> UserFilter:
         user_filter = UserFilter(email=self.email, is_active=self.is_active)
         user_filter.set_pagination(Pagination(page=self.page, page_size=self.page_size))
-        for sf in FilterMapper.parse_sort_string(self.sort):
+        sort_fields = FilterMapper.parse_sort_string(self.sort)
+        for sf in sort_fields:
             user_filter.add_sort(sf.field, sf.direction)
+        if not sort_fields:
+            user_filter.add_sort("created_at", SortDirection.DESC)
         return user_filter
 ```
 
@@ -305,7 +309,7 @@ async def get_list(
 
 **Rate Limiter**
 
-`app.core.api.rate_limiter.ConfigurableRateLimiter` — обёртка над `RateLimiter` из `fastapi-limiter`:
+`app.core.api.rate_limiter.ConfigurableRateLimiter` оборачивает `RateLimiter` из `fastapi-limiter`. Лимиты включаются через `RATE_LIMITER_ENABLED`. При превышении сервер отвечает `429` с кодом `TOO_MANY_REQEST` и строкой `error.detail.RetryAfter` в секундах.
 
 ```python
 from app.core.api.rate_limiter import ConfigurableRateLimiter
@@ -313,7 +317,7 @@ from app.core.api.rate_limiter import ConfigurableRateLimiter
 router = APIRouter(dependencies=[Depends(ConfigurableRateLimiter(times=3, seconds=60))])
 
 # или на конкретном эндпоинте:
-@app.get("/", dependencies=[Depends(ConfigurableRateLimiter(times=3, seconds=60))])
+@router.get("/", dependencies=[Depends(ConfigurableRateLimiter(times=3, seconds=60))])
 async def index(): ...
 ```
 
@@ -323,11 +327,14 @@ async def index(): ...
 
 ```python
 @router.post(
-    "/login",
+    "/login/",
     responses={400: create_response(WrongLoginDataError(username="user"))}
 )
-async def login(...): ...
+async def login() -> AccessTokenResponse:
+    ...
 ```
+
+`app/main.py` преобразует `ApplicationError` в JSON с полями `error` (`code`, `message`, `detail`), `status`, `request_id`, `timestamp`. Ошибки разбора запроса приходят с `422 VALIDATION`. Версионированный API подключается под `API_V1_STR` (`/api/v1` по умолчанию) с `redirect_slashes=False`.
 
 ---
 
@@ -337,7 +344,7 @@ async def login(...): ...
 
 - Глобальный конфиг: `app.core.configs.app.app_config` (класс `AppConfig`).
 - Каждый модуль может иметь собственный `config.py`, унаследованный от `app.core.configs.base.BaseConfig` (в нём же — имена Kafka-топиков и `group_id` подписчиков модуля).
-- Все настройки читаются из файла `.env`.
+- `BaseConfig` читает переменные окружения и `.env`. Имена чувствительны к регистру, пустые значения пропускаются.
 - `.env.example` — шаблон всех переменных; скопируйте его в `.env` при первом развёртывании.
 
 ---
@@ -396,7 +403,7 @@ async def example(mediator: FromDishka[BaseMediator]):
     return await mediator.handle_query(SomeQuery(...))
 ```
 
-В подписчиках FastStream и задачах Taskiq — тот же `FromDishka`, но с `@inject` из соответствующей интеграции (`dishka.integrations.faststream` / `dishka.integrations.taskiq`).
+В подписчиках FastStream и задачах Taskiq — тот же `FromDishka`, но с `@inject` из соответствующей интеграции (`dishka_faststream` / `dishka.integrations.taskiq`).
 
 **Lifetime scopes:** `APP` — инфраструктура на весь процесс (брокер, Redis, S3-клиенты, менеджеры); `REQUEST` — всё, что живёт в рамках запроса/сообщения (`AsyncSession`, репозитории, хендлеры, `BaseEventBus`).
 
@@ -410,7 +417,7 @@ async def example(mediator: FromDishka[BaseMediator]):
 
 | Аннотация | Что даёт | Стоимость |
 |---|---|---|
-| `AuthCurrentUserJWTData` | `AuthUserJWTData` — данные из подписанного JWT (id, roles, permissions) | Без похода в БД |
+| `AuthCurrentUserJWTData` | JWT-контекст пользователя: `id`, `username`, `roles`, `permissions`, `device_id`, `session_id` | Без похода в БД |
 | `CurrentUserModel` | `UserDTO` — пользователь, загруженный по access-токену | Запрос в БД |
 | `ActiveUserModel` | То же + проверка `is_active` | Запрос в БД |
 
@@ -427,14 +434,18 @@ async def get_list(
 **Проверку прав** оформляйте либо отдельной функцией-зависимостью, либо через RBAC-менеджер внутри хендлера (см. следующий раздел). Функция-зависимость подходит, когда решение не зависит от тела запроса:
 
 ```python
-# app/<module>/deps.py
-async def can_update(user: AuthCurrentUserJWTData, rbac: FromDishka[RBACManagerInterface]) -> None:
-    if not rbac.check_permission(user, {"post:update"}):
-        raise AccessDeniedError(need_permissions={"post:update"})
+from dishka.integrations.fastapi import inject
+
+@inject
+async def can_view_users(
+    user: AuthCurrentUserJWTData, rbac: FromDishka[RBACManagerInterface],
+) -> None:
+    if not rbac.check_permission(user, {"user:view"}):
+        raise AccessDeniedError(need_permissions={"user:view"})
 
 
-@router.patch("/{post_id}", dependencies=[Depends(can_update)])
-async def update(post_id: int) -> None: ...
+@router.get("/", dependencies=[Depends(can_view_users)])
+async def list_users() -> PageResult[UserDTO]: ...
 ```
 
 Чего делать не нужно — писать `if user.role == "admin"` внутри бизнес-логики: решение о доступе принимает RBAC-менеджер, а исключение `AccessDeniedError` глобальный exception-хендлер сам превращает в HTTP 403.
@@ -460,9 +471,23 @@ async def update(post_id: int) -> None: ...
 
 Модуль-специфичные методы (`validate_role_name`, `validate_permissions`, `check_security_level`) сознательно не вынесены в `RBACManagerInterface` — это детали конкретно ролевой модели `app/auth` (иерархия уровней, защищённые permissions), а не то, что обязано знать/предоставлять любое совместимое хранилище прав. В интерфейс попадает только тот минимум, которым реально пользуется код за пределами `app/auth`.
 
-`AccessDeniedError(need_permissions=...)` (`app.core.services.auth.exceptions`) — единый формат ошибки для всего проекта, конвертируется глобальным exception-хендлером в HTTP 403 с телом `{"code": "ACCESS_DENIED", "detail": {"permissions": [...]}}`.
+`AccessDeniedError(need_permissions=...)` (`app.core.services.auth.exceptions`) — единый формат ошибки для всего проекта, конвертируется глобальным exception-хендлером в HTTP 403 с телом `{"error": {"code": "ACCESS_DENIED", "message": "Access denied", "detail": {"permissions": [...]}}, ...}`.
 
 **Правило:** если хендлеру нужна и пагинация/кэш, и RBAC — проверка прав всегда идёт первой инструкцией в `handle()`, до вызова `cache_paginated`/`cache` (см. объяснение в разборе `GetListUserQueryHandler`).
+
+### Токены и сессии
+
+| Эндпоинт | Назначение |
+|---|---|
+| `POST /api/v1/auth/login/` | Вход по форме `application/x-www-form-urlencoded`. `username` принимает имя пользователя или email, `password` — пароль. Можно передать `device_id`, `platform`, `device_name`, `os_version`, `app_version`, `fcm_token`. |
+| `POST /api/v1/auth/refresh/` | Ротация токенов по cookie `refresh_token`. |
+| `POST /api/v1/auth/logout/` | Завершение сессии и удаление cookie. |
+| `GET /api/v1/users/sessions/` | Массив активных сессий пользователя. |
+| `DELETE /api/v1/sessions/{session_id}/` | Завершение своей сессии или чужой при наличии `user:update`. `session_id` — UUID. |
+
+`access_token` передаётся в `Authorization: Bearer …` и по умолчанию живёт 5 минут. Refresh-токен живёт 60 дней и передаётся через `HttpOnly` cookie с `Secure`, `SameSite=Strict`, `Path=/`. Повторный вход с тем же `device_id` завершает прежнюю сессию этого устройства. Клиенту нужен один запрос refresh на все параллельные запросы с истёкшим access-токеном.
+
+Начальное состояние аккаунта задаёт `USER_IS_ACTIVE` (в коде по умолчанию `false`). Подтверждение почты выставляет `is_verified`. Маршруты работы с паролем — `POST /api/v1/auth/password/send_reset/`, `/api/v1/auth/password/reset/` и `/api/v1/auth/password/change/`.
 
 ### OAuth Authentication
 
@@ -479,16 +504,19 @@ async def update(post_id: int) -> None: ...
 
 | Method | Path | Описание |
 |--------|------|----------|
-| `GET` | `/api/v1/auth/oauth/{provider}/authorize/` | Получить URL авторизации |
-| `GET` | `/api/v1/auth/oauth/{provider}/authorize/connect/` | Привязать OAuth к существующему аккаунту (требует авторизации) |
+| `POST` | `/api/v1/auth/oauth/{provider}/authorize/` | Получить URL авторизации |
+| `POST` | `/api/v1/auth/oauth/{provider}/authorize/connect/` | Привязать OAuth к существующему аккаунту (требует авторизации) |
 | `GET` | `/api/v1/auth/oauth/{provider}/callback/` | Callback от провайдера, возвращает `AccessTokenResponse` и ставит refresh-cookie |
+| `GET` | `/api/v1/auth/oauth/` | Получить OAuth-привязки текущего пользователя |
+
+Оба `POST` принимают JSON `DeviceMetadataRequest` с обязательными `device_id`, `platform`, `device_name` и необязательными `os_version`, `app_version`, `fcm_token`. Сервер использует PKCE (`S256`) и хранит `state` в Redis 10 минут. Callback с `code` расходует `state` однократно и сверяет провайдера с сохранённым.
 
 **Конфигурация** (`.env`, класс `AuthConfig` в `app/auth/config.py`):
 
 ```env
 OAUTH_GOOGLE_CLIENT_ID=...
 OAUTH_GOOGLE_CLIENT_SECRET=...
-OAUTH_GOOGLE_REDIRECT_URI=https://api.example.com/api/v1/auth/oauth/google/callback
+OAUTH_GOOGLE_REDIRECT_URI=https://api.example.com/api/v1/auth/oauth/google/callback/
 # Аналогично для YANDEX и GITHUB
 ```
 
@@ -508,7 +536,7 @@ URL авторизации / обмена токена / userinfo для каж�
 - `SortField` / `SortDirection` — параметры сортировки.
 - `RelationshipLoading` / `LoadingStrategyType` — стратегии загрузки связей (`LAZY`, `JOINED`, `SELECTIN`, `SUBQUERY`, `IMMEDIATE`).
 
-**Создание фильтра:**
+**Сокращённый пример фильтра** (`app/auth/filters/users.py`)
 
 ```python
 from dataclasses import dataclass
@@ -517,23 +545,23 @@ from app.core.filters.condition import FilterOperator
 from app.core.filters.loading_strategy import LoadingStrategyType
 
 @dataclass
-class PostFilter(BaseFilter):
-    title: str | None = None
-    is_published: bool | None = None
+class UserFilter(BaseFilter):
+    email: str | None = None
+    is_active: bool | None = None
 
     def build_condition(self) -> None:
-        self.add_condition("title", FilterOperator.CONTAINS, self.title)
-        self.add_condition("is_published", FilterOperator.EQ, self.is_published)
-        self.add_relation("author", LoadingStrategyType.SELECTIN)
+        self.add_condition("email", FilterOperator.CONTAINS, self.email)
+        self.add_condition("is_active", FilterOperator.EQ, self.is_active)
+        self.add_relation("roles", LoadingStrategyType.SELECTIN, "permissions")
 ```
 
 **Использование в репозитории:**
 
 ```python
 # IRepository.find_by_filter() применяет фильтр автоматически
-result: PageResult[Post] = await self.post_repository.find_by_filter(
-    model=Post,
-    filters=PostFilter(title="fastapi", is_published=True)
+result: PageResult[User] = await self.user_repository.find_by_filter(
+    model=User,
+    filters=UserFilter(email="example.com", is_active=True)
 )
 ```
 
@@ -548,13 +576,13 @@ from app.core.filters.pagination import Pagination
 from app.core.filters.sort import SortDirection
 from app.core.api.filter_mapper import FilterMapper
 
-post_filter = PostFilter(title="fastapi")
-post_filter.set_pagination(Pagination(page=1, page_size=20))
-post_filter.add_sort("created_at", SortDirection.DESC)
+user_filter = UserFilter(email="example.com")
+user_filter.set_pagination(Pagination(page=1, page_size=20))
+user_filter.add_sort("created_at", SortDirection.DESC)
 
 # Парсинг строки сортировки из query-параметров:
-for sf in FilterMapper.parse_sort_string("created_at:desc,title:asc"):
-    post_filter.add_sort(sf.field, sf.direction)
+for sf in FilterMapper.parse_sort_string("created_at:desc,username:asc"):
+    user_filter.add_sort(sf.field, sf.direction)
 ```
 
 **`PageResult`** — возвращаемый тип `find_by_filter`:
@@ -566,7 +594,7 @@ class PageResult[T]:
     total: int
     page: int
     page_size: int
-    # computed: total_pages, has_next, has_previous, next_page, previous_page
+    # computed: total_pages, has_next, has_previous
 ```
 
 ---
@@ -607,7 +635,7 @@ class PageResult[T]:
                                  ▼
                  ┌───────────────────────────────┐
                  │             Kafka             │
-                 │  топики: auth, profiles, …    │
+                 │  топик: auth                 │
                  └───────────────┬───────────────┘
                                  │
                                  ▼
@@ -634,9 +662,9 @@ class CreatedUserEvent(BaseEvent):
         return str(self.username)
 ```
 
-- `__event_name__` обязателен и состоит **минимум из трёх сегментов**: `<модуль>.<агрегат>.<действие>` в прошедшем времени. Его разбирает `EventName.parse()` (`app/core/events/naming.py`) — единственное место, где живёт это соглашение; из разбора выводятся и топик, и `aggregate_type` — см. шаг 3.
+- `__event_name__` обязателен и состоит **минимум из трёх сегментов**: `<модуль>.<агрегат>.<действие>` в прошедшем времени. `MediatorEventBus` берёт топик из первого сегмента, а `aggregate_type` — из второго.
 - `get_aggregate_id()` обязателен (абстрактный метод `BaseEvent`) — его значение становится ключом Kafka-сообщения, то есть определяет партицию и, следовательно, **порядок событий в пределах одного агрегата**.
-- `event_id` (uuid4) и `created_at` проставляются автоматически, событие неизменяемо (`frozen=True`).
+- `event_id` (UUIDv7) и `created_at` проставляются автоматически, событие неизменяемо (`frozen=True`).
 
 ### 2. Модель регистрирует событие
 
@@ -663,7 +691,7 @@ await self.session.commit()                        # один коммит на 
 await self.user_repository.invalidate_cache()
 ```
 
-`MediatorEventBus` (`app/core/events/mediator/service.py`) не ходит в Kafka — он только пишет строки в outbox через `OutboxRepository` (тот же `AsyncSession`, `Scope.REQUEST`) и инкрементирует счётчик `outbox_events_written_total{topic,event_name}`.
+`MediatorEventBus` (`app/core/events/mediator/service.py`) не ходит в Kafka — он только пишет строки в outbox через `OutboxRepository` (тот же `AsyncSession`, `Scope.REQUEST`).
 
 **`publish()` обязан вызываться до `commit()`.** После коммита `session.add()` не попадёт в ту же транзакцию, и вся гарантия теряется.
 
@@ -673,9 +701,9 @@ await self.user_repository.invalidate_cache()
 
 | Колонка | Значение | Пример для `auth.user.created` |
 |---|---|---|
-| `id` | `uuid7` (монотонный — сохраняет порядок вставки) | `0192...` |
-| `topic` | `EventName.module` — модуль-владелец агрегата, поле роутинга Debezium | `auth` |
-| `aggregate_type` | `EventName.aggregate` — агрегат, породивший событие | `user` |
+| `id` | `event.event_id` (UUIDv7) | `0192...` |
+| `topic` | Первый сегмент `event_name` — модуль-владелец агрегата, поле роутинга Debezium | `auth` |
+| `aggregate_type` | Второй сегмент `event_name` — агрегат, породивший событие | `user` |
 | `aggregate_id` | `event.get_aggregate_id()` | `john` |
 | `event_name` | `__event_name__` | `auth.user.created` |
 | `payload` | `JSONB` — поля события без `event_id`/`created_at` | `{"email": ..., "username": ...}` |
@@ -684,7 +712,7 @@ await self.user_repository.invalidate_cache()
 
 Сериализация — `app/core/outbox/serializer.py`: `asdict(event)` + `json.dumps(..., default=additionally_serialize)`, поэтому в payload попадают только JSON-совместимые значения (UUID/datetime/Enum приводятся к строкам).
 
-> Топик выводится из имени события, а не задаётся вручную. Все события модуля `auth` уезжают в топик `auth`, `profiles.*` — в `profiles` и т.д. Из-за этого имя события **обязано** содержать хотя бы три сегмента.
+> Топик выводится из имени события, а не задаётся вручную. Например, `auth.user.created` и `auth.user.verified` попадают в топик `auth`. Из-за этого имя события **обязано** содержать хотя бы три сегмента.
 >
 > Раскладка по колонкам — каноническая для `io.debezium.transforms.outbox.EventRouter`: `aggregate_type` + `aggregate_id` описывают **агрегат**, а не модуль. Роутинг вынесен в отдельную колонку `topic` (в самом паттерне роутят по `aggregate_type`) только потому, что топик здесь модульный, а не на каждый агрегат: меньше топиков и одна группа консьюмеров на модуль. Сама колонка `topic` — единственная вынужденная избыточность; дублировать в строке ещё и модуль под именем `aggregate_type` не нужно.
 
@@ -738,65 +766,53 @@ transforms.outbox.table.fields.additional.placement =
 
 ### 6. Kafka → FastStream consumer
 
-Реакция на событие — это **подписчик в процессе `consumers`**, а не обработчик внутри процесса `app`:
+Реакция на регистрацию пользователя оформлена подписчиком в `app/auth/consumers/user.py`. Он читает топик `auth` в группе `send-verify-email` и ставит письмо с кодом подтверждения в очередь через `SendVerifyCommand`.
 
 ```python
-# app/<module>/consumers/<name>.py
-router = KafkaRouter()
+from dishka_faststream import FromDishka, inject
+from faststream.kafka import KafkaRouter
 
-@router.subscriber(module_config.SOME_TOPIC, group_id=module_config.SOME_GROUP_ID)
+router = KafkaRouter()
+subscriber = router.subscriber(
+    auth_config.USER_TOPIC,
+    group_id=auth_config.SEND_VERIFY_GROUP_ID,
+)
+
+@subscriber(filter=lambda msg: msg.headers.get("event_name") == CreatedUserEvent.get_name())
 @inject
-async def handle(
-    event: TypedEventDTO[SomePayload],
+async def send_verify_on_user_created(
+    event: TypedEventDTO[CreatedUserPayload],
     mediator: FromDishka[BaseMediator],
     idempotency: FromDishka[EventIdempotencyGuard],
 ) -> None:
     await idempotency.execute(
-        group=module_config.SOME_GROUP_ID,
+        group=auth_config.SEND_VERIFY_GROUP_ID,
         event_id=event.event_id,
-        callback=lambda: mediator.handle_command(
-            SomeCommand(...)
-        ),
+        callback=lambda: mediator.handle_command(SendVerifyCommand(email=event.payload.email)),
     )
 
-```
 
-Роутер подключается в `setup_router()` в `app/consumers.py`.
-
-В топик приходят **все** события модуля-издателя, поэтому подписчик обязан отсеять чужие. Два рабочих способа:
-
-```python
-# 1. Ветвление внутри обработчика (DictEventDTO) — так сделаны все подписчики
-#    репозитория (app/auth/consumers/user.py, app/chats/consumers/profiles.py,
-#    app/profiles/consumers/user.py). Чужое сообщение просто игнорируется,
-#    без ошибок в логах и без пустых веток.
-if event.event_name != CreatedUserEvent.get_name():
+@subscriber
+async def pass_(_event) -> None:
     return
-
-payload = CreatedUserPayload.model_validate(event.payload)
-
-# 2. Фильтр подписчика.
-@subscriber(filter=lambda msg: msg.headers.get("event_name") in SOME_EVENT_NAMES)
 ```
 
-У фильтра есть цена: сообщение, не подошедшее ни под один фильтр, FastStream логирует как `SubscriberNotFound` (уровень ERROR) и пропускает, поэтому к нему приходится добавлять ещё и пустую ветку по умолчанию. Если в топике постоянно есть события мимо фильтра — берите первый вариант; в этом репозитории он и используется.
-
-**Живой пример.** `app/auth/consumers/user.py` слушает топик `auth` в группе `send-verify-email`, отбирает `auth.user.created`, проверяет идемпотентность и вызывает `SendVerifyEventHandler` — так после регистрации пользователю уходит письмо с кодом подтверждения.
+`setup_router()` в `app/consumers.py` подключает `auth_user.router`. Ветка `pass_` принимает остальные события того же топика, чтобы FastStream не логировал их как `SubscriberNotFound`. Для обработчика, который выбирает действие по `event_name` внутри своей функции, используйте `DictEventDTO` и валидируйте payload соответствующей схемой.
 
 ### 7. Идемпотентность
 
 CDC даёт **at-least-once**: после рестарта Debezium или ребаланса consumer-группы сообщение может прийти повторно. Поэтому каждый подписчик проходит через `EventIdempotencyGuard` (`app/core/consumers/idempotency.py`) — `SET consumers:processed:{group}:{event_id} 1 EX 7d NX` в Redis:
 
 - ключ уже есть → событие уже обработано этой группой, выходим;
-- обработка упала → `release()`, чтобы повторная доставка не была проглочена.
+- обработка упала → `execute()` удаляет ключ и повторно поднимает исключение, чтобы следующая доставка могла выполнить обработчик.
 
 Ключ включает `group`, поэтому одно и то же событие может независимо обработаться разными consumer-группами.
 
-Для идемпотентности **входящих HTTP-запросов** есть отдельный `IdempotencyStore` (`app/core/services/idempotency.py`) — он кэширует результат операции по клиентскому ключу и берёт лок на время выполнения.
+Для идемпотентности **входящих HTTP-запросов** есть отдельный `IdempotencyStore` (`app/core/api/idempotency.py`) — он кэширует успешный результат на 24 часа по клиентскому ключу в пределах операции и владельца. Конкурирующий запрос с тем же ключом получает `409 IDEMPOTENCY_CONFLICT`, пока действует блокировка (TTL 30 секунд).
 
 ### 8. Очистка outbox
 
-Таблица растёт бесконечно, поэтому `OutboxCleanupTask` (`app/core/outbox/task.py`) — периодическая Taskiq-задача в процессе `scheduler`/`queue_worker` — удаляет строки старше `OUTBOX_RETENTION_DAYS` батчами по `OUTBOX_CLEANUP_BATCH_SIZE` (не более `MAX_CLEANUP_BATCHES_PER_RUN = 50` батчей за запуск), считая `outbox_cleanup_deleted_total`.
+Таблица растёт бесконечно, поэтому `OutboxCleanupTask` (`app/core/outbox/task.py`) — периодическая Taskiq-задача в процессе `scheduler`/`queue_worker` — удаляет строки старше `OUTBOX_RETENTION_DAYS` батчами по `OUTBOX_CLEANUP_BATCH_SIZE` (не более `MAX_CLEANUP_BATCHES_PER_RUN = 50` батчей за запуск), и пишет число удалённых строк в лог `Outbox cleanup finished`.
 
 Удаление безопасно: EventRouter публикует только `INSERT`-события, а `tombstones.on.delete=false` не даёт появиться tombstone-записям. Ретенция должна быть заметно больше максимально ожидаемого лага Debezium.
 
@@ -814,20 +830,15 @@ CDC даёт **at-least-once**: после рестарта Debezium или ре
 
 | Переменная | По умолчанию | Смысл |
 |---|---|---|
-| `OUTBOX_RETENTION_DAYS` | `7` | Сколько дней хранить отправленные строки |
+| `OUTBOX_RETENTION_DAYS` | `7` | Сколько дней хранить строки outbox |
 | `OUTBOX_CLEANUP_INTERVAL_SECONDS` | `3600` | Период запуска задачи очистки (переводится в cron-выражение) |
 | `OUTBOX_CLEANUP_BATCH_SIZE` | `5000` | Размер батча `DELETE ... RETURNING` |
 | `BROKER_URL` | — | `bootstrap.servers` Kafka |
-| `GROUP_ID` | — | `client_id` продюсера/консьюмера по умолчанию |
+| `CLIENT_ID` | `main` | `client_id` FastStream и `group_id` низкоуровневого `AIOKafkaConsumer` |
 
 Имена топиков и `group_id` подписчиков объявляются в `config.py` модуля (`BaseConfig`), а не хардкодятся в коде подписчика.
 
-### Метрики
-
-| Метрика | Где | Смысл |
-|---|---|---|
-| `outbox_events_written_total{topic,event_name}` | `app` | Сколько событий записано в outbox |
-| `outbox_cleanup_deleted_total` | `scheduler` | Сколько строк удалено ретенцией |
+### Состояние коннектора
 
 Лаг и состояние коннектора смотрятся через Kafka Connect REST API:
 
@@ -875,7 +886,7 @@ class UserRepository(IRepository[User], CacheRepository):
 | `cache(type_model, func, ttl=60, *args, **kwargs)` | Кэширование одного Pydantic-объекта: ключ строится автоматически по модели/функции/аргументам (`_build_key`). |
 | `cache_paginated(type_model, func, ttl=60, *args, **kwargs)` | То же для `PageResult[...]` (списки с пагинацией). |
 | `cache_with_key(key, ...)` / `cache_with_key_paginated(key, ...)` | Те же операции с явно заданным ключом — когда нужен предсказуемый/переиспользуемый ключ. |
-| `invalidate_cache(*keys)` | Без аргументов — инкрементирует версию списков (`_LIST_VERSION_KEY`), из-за чего все ранее выданные ключи модели становятся недостижимыми; с ключами — удаляет конкретные записи. Вызывайте после `create/update/delete`. |
+| `invalidate_cache(*keys)` | Без аргументов — инкрементирует версию списков (`_LIST_VERSION_KEY`), из-за чего версия меняется для всех списков с тем же `_LIST_VERSION_KEY`; с ключами — удаляет конкретные записи. Вызывайте после `create/update/delete`. |
 
 Ключ имеет вид `cache:<DTO>:ver=<version>:<module>.<qualname>:<sha256(args)>`, поэтому:
 
@@ -895,6 +906,8 @@ Rate limiting (`fastapi-limiter`) использует тот же Redis, но �
 
 ```python
 from dataclasses import dataclass
+from dishka import FromDishka
+from dishka.integrations.taskiq import inject
 from app.core.services.queues.task import BaseTask
 
 @dataclass
@@ -915,7 +928,7 @@ class ResizeImage(BaseTask):
 broker.register_task(
     OutboxCleanupTask.run,
     OutboxCleanupTask.get_name(),
-    schedule=[{"cron": f"*/{app_config.OUTBOX_CLEANUP_INTERVAL_SECONDS // 60} * * * *"}],
+    schedule=[{"cron": f"*/{max(1, app_config.OUTBOX_CLEANUP_INTERVAL_SECONDS // 60)} * * * *"}],
 )
 ```
 
@@ -932,7 +945,7 @@ await queue_service.push(
 
 `QueueService` также умеет `is_ready(task_id)`, `get_result(task_id)`, `wait_result(task_id, ...)`.
 
-В тестовом окружении (`ENVIRONMENT=testing`) вместо Redis-брокера используется `InMemoryBroker`.
+При `ENVIRONMENT=testing` вне worker-процесса используется `InMemoryBroker`. В остальных случаях используется `ListQueueBroker` с `RedisAsyncResultBackend`.
 
 ---
 
@@ -940,41 +953,21 @@ await queue_service.push(
 
 **Используется:** [aiosmtplib](https://aiosmtplib.readthedocs.io/en/stable) + [Jinja2](https://jinja.palletsprojects.com)
 
-**Создание шаблона:**
+**Шаблоны** хранятся в `app/auth/emails/views/`. `VerifyTokenTemplate` из `app/auth/emails/templates.py` рендерит `verify.html` и передаёт в него email, код и ссылку для подтверждения.
+
+**Отправка**
 
 ```python
-from pathlib import Path
-from app.core.services.mail.template import BaseTemplate
-
-class WelcomeTemplate(BaseTemplate):
-    def __init__(self, username: str) -> None:
-        self.username = username
-
-    def _get_dir(self) -> Path:
-        return Path("app/my_module/emails/views")
-
-    def _get_name(self) -> str:
-        return "welcome.html"
-```
-
-HTML-шаблон (`welcome.html`):
-
-```html
-<h1>Привет, {{ username }}!</h1>
-<p>Добро пожаловать.</p>
-```
-
-**Отправка:**
-
-```python
+from app.auth.emails.templates import VerifyTokenTemplate
 from app.core.services.mail.service import BaseMailService, EmailData
 
-email_data = EmailData(subject="Добро пожаловать", recipient=user.email)
-template = WelcomeTemplate(username=user.username)
+email_data = EmailData(subject="Код для верификации почты", recipient=user.email)
+template = VerifyTokenTemplate(email=user.email, token=verify_token)
 
-await mail_service.send(template=template, email_data=email_data)   # синхронно
-await mail_service.queue(template=template, email_data=email_data)  # через очередь
+await mail_service.queue(template=template, email_data=email_data)  # задача mail.send
 ```
+
+`mail_service.send(...)` дожидается ответа SMTP в текущей корутине. `mail_service.queue(...)` рендерит шаблон и возвращает идентификатор фоновой задачи.
 
 ---
 
@@ -1012,7 +1005,7 @@ from dishka import FromDishka
 from app.core.services.storage.service import StorageService
 from app.core.services.storage.dtos import UploadFile
 
-@router.post("/upload")
+@router.post("/upload/")
 async def upload(file: FastAPIUploadFile, storage: FromDishka[StorageService]):
     key = await storage.upload_file(UploadFile(
         bucket_name="base",
@@ -1041,7 +1034,7 @@ def bucket_policy(self) -> dict[str, Policy]:
 анонимный доступ к SeaweedFS решается именно bucket policy, отдельной `anonymous`-identity
 в `infra/seaweedfs/entrypoint.sh` нет.
 
-Медиа-файлы дополнительно проходят через `MediaProbeService` (`app/core/services/media`, реализация на `ffprobe`) — он определяет реальный тип/длительность/размеры до сохранения.
+Для чтения длительности, размеров и других свойств медиа в `app/core/services/media/` есть `MediaProbeService` с реализацией на `ffprobe`. Сервис вызывается явно при обработке файлов.
 
 ---
 
@@ -1057,7 +1050,7 @@ def bucket_policy(self) -> dict[str, Policy]:
 | `ConnectionManager` | `manager.py` | Реестр соединений процесса, подписки на каналы, чтение своего Redis-стрима, claim «зависших» записей, метрики |
 | `PresenceService` | `presence.py` | Онлайн-присутствие пользователей в Redis (TTL `WS_PRESENCE_TTL`) |
 | `WebsocketKeys` | `keys.py` | Схема ключей Redis (стрим gateway, маршруты, соединения) |
-| `DeliveryDTO` | `dtos.py` | Формат доставляемого клиенту события |
+| `DeliveryDTO` | `dtos.py` | Внутренний конверт доставки с `recipients`, `require_subscription` и опциональным `expires_at` |
 
 **Основные методы `ConnectionManager`:**
 
@@ -1088,8 +1081,8 @@ def bucket_policy(self) -> dict[str, Policy]:
 from dishka import FromDishka
 from app.core.message_brokers.base import BaseMessageBroker
 
-async def notify(broker: FromDishka[BaseMessageBroker]) -> None:
-    await broker.send_data(key="chat_1", topic="chats.offline-delivery", data={"action": "created"})
+async def report_ready(broker: FromDishka[BaseMessageBroker], diagnostics_topic: str) -> None:
+    await broker.send_data(key="worker-1", topic=diagnostics_topic, data={"status": "ready"})
 ```
 
 > **Важно.** Прямой `send_*` — это транспорт для служебных/производных сообщений (например, fan-out уже обработанного события между процессами). **Доменные события так публиковать нельзя** — они всегда идут через outbox, см. [Событийная архитектура](#событийная-архитектура-outbox--wal--debezium). Отправка в Kafka из хендлера не участвует в транзакции БД, поэтому даёт рассинхрон при откате или падении.
@@ -1126,17 +1119,15 @@ PrometheusFastApiInstrumentator(
 ).instrument(app, latency_lowr_buckets=(0.1, 0.5, 1, 1.5, 2, 2.5, 3)).expose(app, should_gzip=True, tags=["core"])
 ```
 
-Процесс `consumers` поднимает собственный `/metrics` (ASGI-роут FastStream, порт `9002`) с `KafkaPrometheusMiddleware`.
+Процесс `consumers` отдаёт `/metrics` через ASGI FastStream на внутреннем порту `9002`. `KafkaPrometheusMiddleware` собирает метрики консьюмера, а `MultiProcessCollector` читает их из каталога `PROMETHEUS_MULTIPROC_DIR`. Для multiprocess-метрик задайте `PROMETHEUS_MULTIPROC_DIR=/prometheus` в `.env` до запуска контейнеров. Compose монтирует `/prometheus` отдельно для каждого процесса приложения.
 
-**Доменные метрики:**
+**Метрики WebSocket-gateway:**
 
 | Метрика | Процесс | Смысл |
 |---|---|---|
-| `outbox_events_written_total{topic,event_name}` | `app` | События, записанные в outbox |
-| `outbox_cleanup_deleted_total` | `scheduler` | Строки, удалённые ретенцией |
-| `ws_active_connections`, `ws_active_subscriptions` | `app` | Состояние WebSocket-gateway |
-| `ws_connection_evictions`, `ws_delivery_latency` | `app` | Отключения и задержка доставки |
-| `ws_gateway_stream_*` | `app` | Длина, pending и claim Redis-стрима gateway'я |
+| `chat_ws_active_connections`, `chat_ws_active_subscriptions` | `app` | Состояние WebSocket-gateway |
+| `chat_ws_connection_evictions_total`, `chat_ws_delivery_latency_seconds` | `app` | Отключения и задержка доставки |
+| `chat_ws_gateway_stream_*` | `app` | Длина, pending и claim Redis-стрима gateway'я |
 
 Состояние CDC-конвейера смотрится не в Prometheus, а через Kafka Connect REST API: `GET localhost:8083/connectors/outbox-connector/status`.
 
@@ -1216,122 +1207,35 @@ alembic upgrade head && python -m app.init_data
 
 ### 1. Структура модуля
 
-```
-new_module/
-├── models/              # ORM-модели (+ объявления доменных событий рядом с моделью)
-├── dtos/                # Внутренние DTO (Pydantic)
-├── schemas/             # Request / Response схемы
-│   └── <entity>/
-│       ├── requests.py
-│       └── responses.py
-├── filters/             # Filter-классы
-├── repositories/        # Репозитории (SQLAlchemy + Redis)
-├── commands/            # Command + CommandHandler
-│   └── <entity>/
-├── queries/             # Query + QueryHandler
-│   └── <entity>/
-├── consumers/           # FastStream-подписчики на Kafka-топики (реакция на события)
-├── tasks/               # (опционально) фоновые Taskiq-задачи
-├── emails/              # (опционально) шаблоны писем
-│   ├── templates.py
-│   └── views/
-├── services/            # (опционально) доменные сервисы модуля
-├── __init__.py
-├── config.py            # (опционально) ModuleConfig(BaseConfig) — в т.ч. имена топиков и group_id
-├── exceptions.py
-├── deps.py              # FastAPI-зависимости
-├── providers.py         # Dishka-провайдер
-├── routers.py           # Агрегирующий роутер
-└── tasks.py             # Регистрация Taskiq-задач (register_<module>_tasks)
-```
+За эталон берите дерево `app/auth` из [Project Structure](#project-structure). Модель и её события лежат в `models/`, доступ к данным — в `repositories/`, команды и запросы — в `commands/` и `queries/`. HTTP-контракт описывают `schemas/` и `routes/v1/`, сборку зависимостей — `providers.py`.
 
-> Межмодульное взаимодействие идёт **через события в Kafka** (см. [Событийная архитектура](#событийная-архитектура-outbox--wal--debezium)), а не через прямые импорты чужих репозиториев. Синхронный доступ допустим только через порт в `app/core` (как `RBACManagerInterface`), реализация которого регистрируется через `alias(...)` в провайдере модуля.
+> Синхронный доступ к инфраструктуре оформляйте через порты в `app/core`. Например, `AuthModuleProvider` связывает `RBACManagerInterface` с `AuthRBACManager` через `alias(...)`. Асинхронные реакции оформляйте подписчиками Kafka.
 
 ### 2. Пошаговое создание
 
-**1. Модель и её доменные события:**
+**1. Модель и доменное событие.** `User` и `CreatedUserEvent` объявлены вместе в `app/auth/models/user.py`. `User.create()` регистрирует событие, а модели импортируются в `app/core/models.py` для Alembic.
+
+**2. Фильтр.** `UserFilter` (`app/auth/filters/users.py`) описывает условия для полей `User` и загрузку связей. `GetUsersRequest.to_user_filter()` устанавливает пагинацию и сортировку до передачи фильтра в query-хендлер.
+
+**3. Репозиторий.** `UserRepository` (`app/auth/repositories/user.py`) использует `IRepository[User]` для чтения и `CacheRepository` для кэша. Общий `find_by_filter()` строит запрос по фильтру, а методы репозитория покрывают операции, специфичные для пользователя.
+
+**4. Command + Handler.** `RegisterCommandHandler` (`app/auth/commands/users/register.py`) проверяет данные, создаёт пользователя и сохраняет событие в той же транзакции. Сокращённый фрагмент после проверок.
 
 ```python
-from app.core.db.base_model import BaseModel, DateMixin
-from app.core.events.event import BaseEvent
-
-
-@dataclass(frozen=True)
-class ArticleCreatedEvent(BaseEvent):
-    article_id: int
-    author_id: int
-
-    __event_name__: str = "articles.article.created"   # <модуль>.<агрегат>.<действие>
-
-    def get_aggregate_id(self) -> str:
-        return str(self.article_id)
-
-
-class Article(BaseModel, DateMixin):
-    __tablename__ = "articles"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    title: Mapped[str] = mapped_column(String(255))
-
-    @classmethod
-    def create(cls, title: str, author_id: int) -> "Article":
-        article = cls(title=title, author_id=author_id)
-        article.register_event(ArticleCreatedEvent(article_id=article.id, author_id=author_id))
-        return article
+user = User.create(
+    email=command.email,
+    username=command.username,
+    password_hash=await self.hash_service.hash_password(command.password),
+    roles={role},
+)
+await self.user_repository.create(user)
+await self.event_bus.publish(user.pull_events())
+await self.session.commit()
+await self.user_repository.invalidate_cache()
+return UserDTO.model_validate(user)
 ```
 
-Зарегистрировать модель в `app/core/models.py` — иначе Alembic её не увидит.
-
-**2. Фильтр:**
-
-```python
-@dataclass
-class ArticleFilter(BaseFilter):
-    title: str | None = None
-
-    def build_condition(self) -> None:
-        self.add_condition("title", FilterOperator.CONTAINS, self.title)
-```
-
-**3. Репозиторий:**
-
-```python
-@dataclass
-class ArticleRepository(IRepository[Article], CacheRepository):
-    async def create(self, article: Article) -> None:
-        self.session.add(article)
-
-    def apply_relationship_filters(self, stmt: Select, filters: ArticleFilter) -> Select:
-        return stmt
-```
-
-`CacheRepository` подмешивается, только если репозиторию действительно нужен кэш (см. [Кэширование](#кэширование-cacherepository)).
-
-**4. Command + Handler:**
-
-```python
-@dataclass(frozen=True)
-class CreateArticleCommand(BaseCommand):
-    title: str
-    user_id: int
-
-@dataclass(frozen=True)
-class CreateArticleCommandHandler(BaseCommandHandler[CreateArticleCommand, ArticleDTO]):
-    session: AsyncSession
-    event_bus: BaseEventBus
-    article_repository: ArticleRepository
-
-    async def handle(self, command: CreateArticleCommand) -> ArticleDTO:
-        article = Article.create(title=command.title, author_id=command.user_id)
-        await self.article_repository.create(article)
-
-        await self.event_bus.publish(article.pull_events())   # INSERT в outbox
-        await self.session.commit()                           # один коммит на данные + события
-        await self.article_repository.invalidate_cache()
-
-        return ArticleDTO.model_validate(article)
-```
-
-Порядок важен: `publish()` кладёт строки в `outbox_messages` через тот же `AsyncSession`, поэтому вызывается **до** `commit()`. Инвалидация кэша — после успешного коммита.
+Порядок важен. `publish()` добавляет запись в outbox до `commit()`. Инвалидация кэша выполняется после успешного коммита.
 
 **4.1. Query + Handler (пагинация + кэш + RBAC):**
 
@@ -1388,120 +1292,50 @@ class GetListUserQueryHandler(BaseQueryHandler[GetListUserQuery, PageResult[User
 
 - **`GetListUserQuery`** — как и любой `BaseQuery`, это неизменяемый (`frozen=True`) dataclass. Он не содержит логики — только данные, необходимые обработчику: уже собранный `UserFilter` (см. [Filter System](#filter-system)) и JWT-данные текущего пользователя `AuthUserJWTData` (нужны для проверки прав внутри хендлера).
 - **`GetListUserQueryHandler`** наследует `BaseQueryHandler[GetListUserQuery, PageResult[UserDTO]]` — типизированный контракт «на входе `GetListUserQuery`, на выходе `PageResult[UserDTO]`». Зависимости (`UserRepository`, `AuthRBACManager`) объявлены как обычные поля dataclass и подставляются Dishka через `providers.py` — никакого ручного создания сервисов внутри хендлера.
-- **Проверка прав — первым делом в `handle`, до кэша.** `rbac_manager.check_permission(...)` вызывается в публичном `handle`, а не в закэшированном `_handle`. Это важно: если бы проверка была внутри `_handle`, при попадании в кэш (cache hit) она бы вообще не выполнилась, и второй пользователь без нужных прав получил бы чужой закэшированный ответ. При отсутствии прав выбрасывается `AccessDeniedError(need_permissions=...)` — глобальный exception-хендлер сам превратит её в HTTP 403 (см. `app/core/exceptions.py`).
+- **Проверка прав — первым делом в `handle`, до кэша.** `rbac_manager.check_permission(...)` вызывается в публичном `handle`, а не в закэшированном `_handle`. Это важно: если бы проверка была внутри `_handle`, при попадании в кэш (cache hit) она бы вообще не выполнилась, и второй пользователь без нужных прав получил бы чужой закэшированный ответ. При отсутствии прав выбрасывается `AccessDeniedError(need_permissions=...)` — глобальный exception-хендлер сам превратит её в HTTP 403 (см. `app/main.py`).
 - **Разделение `handle` / `_handle`.** Публичный `handle` = «проверить права → вызвать `cache_paginated`». Приватный `_handle` = «чистая» функция без побочных проверок, которую `cache_paginated` вызывает только при промахе кэша (cache miss) и результат которой сериализуется в Redis. Такое разделение — стандартный паттерн для любого читающего хендлера, где нужен и RBAC, и кэш.
-- **В кэш и в `_handle` передаётся только `user_filter`, а не весь `query`.** Это специально: ключ кэша строится из тех же `*args/**kwargs`, что передаются в закэшированную функцию (см. ниже), поэтому в него нельзя передавать `query` целиком — внутри него лежит `user_jwt_data` (роли/права конкретного пользователя). Если бы ключ включал JWT-данные, кэш почти никогда бы не переиспользовался между пользователями (а с учётом того, что `roles`/`permissions` собираются в `set` — ещё и был бы нестабилен между запусками процесса из-за рандомизации хэшей). Правило: в кэшируемую функцию передаются только параметры, которые действительно влияют на *содержимое* ответа; авторизационный контекст туда не попадает — он уже проверен строкой выше.
-- **`user_repository.cache_paginated(UserDTO, self._handle, ttl=200, user_filter=query.user_filter)`** — обёртка из `CacheRepository` (`app/core/db/repository.py`, подмешивается в каждый `IRepository`). Она сама строит ключ кэша на основе имени модели DTO, модуля/имени функции (`self._handle`) и хэша переданных аргументов (`user_filter`), проверяет Redis, а при промахе вызывает `self._handle(user_filter=user_filter)`, сохраняет `PageResult` в Redis на `ttl` секунд и возвращает результат. При изменении данных кэш инвалидируется через `invalidate_cache()` (инкремент версии), что делает все ранее выданные ключи для этой модели «протухшими» без явного удаления каждого ключа.
+- **В кэш и в `_handle` передаётся только `user_filter`, а не весь `query`.** Это специально: ключ кэша строится из тех же `*args/**kwargs`, что передаются в закэшированную функцию (см. ниже), поэтому в него нельзя передавать `query` целиком — внутри него лежит `user_jwt_data` (роли/права конкретного пользователя). Если бы ключ включал JWT-данные, кэш почти никогда бы не переиспользовался между пользователями (а с учётом того, что в ключе оказался бы авторизационный контекст, который не меняет состав этого списка). Правило: в кэшируемую функцию передаются только параметры, которые действительно влияют на *содержимое* ответа; авторизационный контекст туда не попадает — он уже проверен строкой выше.
+- **`user_repository.cache_paginated(UserDTO, self._handle, ttl=200, user_filter=query.user_filter)`** — обёртка из `CacheRepository` (`app/core/db/repository.py`, подключён в `UserRepository`). Она сама строит ключ кэша на основе имени модели DTO, модуля/имени функции (`self._handle`) и хэша переданных аргументов (`user_filter`), проверяет Redis, а при промахе вызывает `self._handle(user_filter=user_filter)`, сохраняет `PageResult` в Redis на `ttl` секунд и возвращает результат. При изменении данных кэш инвалидируется через `invalidate_cache()` (инкремент версии), что делает все ранее выданные ключи для этой модели «протухшими» без явного удаления каждого ключа.
 - **`find_by_filter(User, filters=user_filter)`** — общий метод `IRepository` (не специфичный для `User`): строит `SELECT` с учётом `loading_config` фильтра (жадная подгрузка связей), применяет условия из фильтра, считает `COUNT(*)` для `total`, применяет сортировку и `OFFSET/LIMIT` из `filters.pagination`, и возвращает уже готовый `PageResult[User]` — конвертация в DTO происходит уровнем выше, в `_handle`.
 - **Маппинг в DTO.** Каждая ORM-модель конвертируется явно: `UserDTO.model_validate(user)`. Хендлеры никогда не возвращают ORM-модели наружу — только DTO/Pydantic-схемы.
 
 **Правило для любого нового кэширующего query-хендлера:** в `cache`/`cache_paginated` передавайте явными kwargs только то подмножество параметров запроса, которое влияет на данные (фильтр, id и т.п.). Никогда не передавайте туда весь `Query`/`Command` целиком, если внутри есть JWT-данные, объект пользователя или что-то ещё, что делает ключ кэша шире, чем реально нужно.
 
-Используйте этот файл (`app/auth/queries/users/get_list.py`) как образец для любого нового «списочного» query-хендлера с пагинацией: `GetListArticlesQuery` / `GetListArticlesQueryHandler` в новом модуле строятся ровно по этой же схеме.
-
-**5. DI-провайдер:**
+**5. DI-провайдер.** `AuthModuleProvider` (`app/auth/providers.py`) регистрирует обработчики через `provide_all(...)`, а пары «команда → обработчик» и «запрос → обработчик» добавляет через `@decorate` в `CommandRegistry` и `QueryRegistry`.
 
 ```python
-class ArticleModuleProvider(Provider):
-    scope = Scope.REQUEST
-
-    article_repository = provide(ArticleRepository)
-    create_handler = provide(CreateArticleCommandHandler)
-    get_list_handler = provide(GetListArticlesQueryHandler)
-
-    @decorate
-    def register_commands(self, registry: CommandRegistry) -> CommandRegistry:
-        registry.register_command(CreateArticleCommand, CreateArticleCommandHandler)
-        return registry
-
-    @decorate
-    def register_queries(self, registry: QueryRegistry) -> QueryRegistry:
-        registry.register_query(GetListArticlesQuery, GetListArticlesQueryHandler)
-        return registry
+# Фрагменты методов регистрации AuthModuleProvider
+command_registry.register_command(RegisterCommand, RegisterCommandHandler)
+query_registry.register_query(GetListUserQuery, GetListUserQueryHandler)
 ```
 
-**6. Роутер:**
+**6. Роутер.** `app/auth/routes/v1/user.py` принимает `UserCreateRequest` и вызывает медиатор с `RegisterCommand`. Эндпоинт отвечает `201 UserResponse`. Для чтения списка `GET /users/` принимает `GetUsersRequest` и возвращает `PageResult[UserDTO]` через `GetListUserQuery`.
 
-```python
-router = APIRouter(prefix="/articles", route_class=DishkaRoute)
+**7. Подписчик.** `app/auth/consumers/user.py` обрабатывает `auth.user.created` через `EventIdempotencyGuard.execute()` и `SendVerifyCommand`. Полный пример приведён в [Kafka → FastStream consumer](#6-kafka--faststream-consumer).
 
-@router.post("/", status_code=201)
-async def create_article(
-    data: ArticleCreateRequest,
-    mediator: FromDishka[BaseMediator],
-) -> ArticleResponse:
-    dto = await mediator.handle_command(CreateArticleCommand(title=data.title, user_id=...))
-    return ArticleResponse.model_validate(dto)
-```
+**8. Подключение.** Используйте существующие точки сборки.
 
-**7. Подписчик на события (если модуль на что-то реагирует):**
-
-```python
-# app/articles/consumers/profiles.py
-router = KafkaRouter()
-
-@router.subscriber(article_config.PROFILE_TOPIC, group_id=article_config.PROFILE_GROUP_ID)
-@inject
-async def on_profile_updated(
-    event: TypedEventDTO[ProfilePayload],
-    mediator: FromDishka[BaseMediator],
-    idempotency: FromDishka[EventIdempotencyGuard],
-) -> None:
-    await idempotency_guard.(
-        group=article_config.PROFILE_GROUP_ID, event_id=event.event_id
-    ):
-        return
-    await mediator.handle_command(UpsertAuthorProjectionCommand(...))
-```
-
-**8. Регистрация модуля** — в трёх точках:
-
-```python
-# app/core/di/container.py
-from app.articles.providers import ArticleModuleProvider
-
-def create_container(*app_providers: Provider) -> AsyncContainer:
-    providers = [
-        *get_core_providers(),
-        AuthModuleProvider(),
-        ArticleModuleProvider(),   # ← добавить
-    ]
-    return make_async_container(*providers, *app_providers)
-
-# app/main.py — HTTP-роуты
-from app.articles.routers import router_v1 as article_router_v1
-
-def setup_router(app: FastAPI) -> None:
-    app.include_router(auth_router_v1, prefix=app_config.API_V1_STR)
-    app.include_router(article_router_v1, prefix=app_config.API_V1_STR)   # ← добавить
-
-# app/consumers.py — подписчики Kafka
-from app.articles.consumers import profiles
-
-def setup_router(broker: KafkaBroker) -> None:
-    broker.include_router(profiles.router)   # ← добавить
-
-# app/core/tasks.py — фоновые задачи
-from app.articles.tasks import register_article_tasks
-
-def register_tasks(broker: AsyncBroker) -> None:
-    register_article_tasks(broker)   # ← добавить
-```
+| Что подключается | Где |
+|---|---|
+| `AuthModuleProvider` | `app/core/di/container.py` → `create_container()` |
+| HTTP-роуты auth | `app/auth/routers.py` → `router_v1`, затем `app/main.py` → `setup_router()` |
+| Подписчики auth | `app/consumers.py` → `setup_router()` |
+| Фоновые задачи | `app/core/tasks.py` → `register_tasks()` |
 
 ### 3. Соглашения по именованию
 
 | Элемент | Стиль | Пример |
 |---------|-------|--------|
-| Модуль | существительное (мн. число) | `articles`, `orders` |
-| Команда | глагол + существительное | `CreateArticleCommand`, `PublishPostCommand` |
-| Query | `Get` + существительное | `GetListArticlesQuery`, `GetArticleByIdQuery` |
+| Пакет | Краткое имя области | `core`, `auth` |
+| Команда | глагол + существительное | `RegisterCommand`, `ChangePasswordCommand` |
+| Query | `Get` + существительное | `GetListUserQuery`, `GetByAccessTokenQuery` |
 | Класс события | действие в прош. времени + сущность + `Event` | `CreatedUserEvent`, `VerifiedUserEvent` |
-| `__event_name__` | `<модуль>.<агрегат>.<действие>` (3 сегмента, прош. время) | `auth.user.created`, `profiles.profile.updated` |
-| Kafka-топик | первый сегмент имени события (выводится автоматически) | `auth`, `profiles`, `chats` |
-| `group_id` подписчика | назначение подписчика, а не имя модуля | `delivery-router`, `offline-push` |
-| Класс задачи | действие + `Task` | `OutboxCleanupTask`, `PushOfflineRecipientsTask` |
-| `__task_name__` | `<домен>.<действие>` | `outbox.cleanup`, `image.resize` |
-| Фильтр | существительное + `Filter` | `ArticleFilter` |
-| Репозиторий | существительное + `Repository` | `ArticleRepository` |
+| `__event_name__` | `<модуль>.<агрегат>.<действие>` (3 сегмента, прош. время) | `auth.user.created`, `auth.user.verified` |
+| Kafka-топик | первый сегмент имени события (выводится автоматически) | `auth` |
+| `group_id` подписчика | назначение подписчика, а не имя модуля | `send-verify-email` |
+| Класс задачи | действие + `Task` | `OutboxCleanupTask`, `SendEmail` |
+| `__task_name__` | `<домен>.<действие>` | `outbox.cleanup`, `mail.send` |
+| Фильтр | существительное + `Filter` | `UserFilter` |
+| Репозиторий | существительное + `Repository` | `UserRepository` |
 
 Имена топиков и `group_id` объявляются в `config.py` модуля (`BaseConfig`) и переопределяются через `.env`, а не хардкодятся в подписчике.
