@@ -5,7 +5,8 @@ from app.auth.commands.permissions.add_permission_user import (
     AddPermissionToUserCommand,
     AddPermissionToUserCommandHandler,
 )
-from app.auth.exceptions import NotFoundPermissionsError
+from app.auth.exceptions import NotFoundPermissionsError, NotFoundUserError
+from app.core.services.auth.exceptions import AccessDeniedError
 from app.core.utils import fromtimestamp
 
 
@@ -76,3 +77,30 @@ class TestAddPermissionToUserCommand:
 
         assert await token_blacklist_repository.get_user_blacklist(user.id) == fromtimestamp(float("0"))
 
+    @pytest.mark.parametrize(
+        ("actor_permissions", "missing_user", "error"),
+        [
+            pytest.param(["user:update"], False, AccessDeniedError, id="no-permission-update"),
+            pytest.param(["permission:update"], False, AccessDeniedError, id="no-user-update"),
+            pytest.param(["user:update", "permission:update"], True, NotFoundUserError, id="missing-user"),
+        ],
+    )
+    async def test_rejected_addition(
+        self, handler, create_user, create_permissions, make_user_jwt, token_blacklist_repository,
+        actor_permissions, missing_user, error
+    ) -> None:
+        user = await create_user()
+        await create_permissions({"test:create"})
+        actor = make_user_jwt(permissions=actor_permissions)
+
+        with pytest.raises(error):
+            await handler.handle(
+                AddPermissionToUserCommand(
+                    permissions={"test:create"},
+                    user_id=0 if missing_user else user.id,
+                    user_jwt_data=actor,
+                )
+            )
+
+        assert {permission.name for permission in user.permissions} == set()
+        assert await token_blacklist_repository.get_user_blacklist(user.id) == fromtimestamp(0)

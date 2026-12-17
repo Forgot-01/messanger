@@ -16,7 +16,7 @@ class ContextMiddleware:
         request_id = uuid4()
 
         scope.setdefault("state", {})
-        scope["state"]["request_id"] = request_id
+        scope["state"].setdefault("request_id", request_id)
 
         async def send_wrapper(message: Message) -> None:
             if message["type"] == "http.response.start":

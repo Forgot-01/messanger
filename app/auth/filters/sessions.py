@@ -16,7 +16,9 @@ class SessionFilter(BaseFilter):
     def build_condition(self) -> None:
         self.add_condition("user_id", FilterOperator.EQ, self.user_id)
         self.add_condition("device_id", FilterOperator.EQ, self.device_id)
-        self.add_condition("is_active", FilterOperator.EQ, self.is_active)
+        if self.is_active is not None:
+            operator = FilterOperator.IS_NULL if self.is_active else FilterOperator.IS_NOT_NULL
+            self.add_condition("revoked_at", operator, None)
 
         self.add_condition("last_activity", FilterOperator.GTE, self.last_activity_after)
         self.add_condition("last_activity", FilterOperator.LTE, self.last_activity_before)

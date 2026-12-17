@@ -67,3 +67,13 @@ class TestCreateCommand:
                     user_jwt_data=user_jwt_data
                 )
             )
+
+    async def test_create_without_requested_permission(self, handler, make_user_jwt, permission_repository) -> None:
+        actor = make_user_jwt(permissions=["permission:create"])
+
+        with pytest.raises(AccessDeniedError):
+            await handler.handle(
+                CreatePermissionCommand(name="test:create", user_jwt_data=actor)
+            )
+
+        assert await permission_repository.get_permission_by_name("test:create") is None

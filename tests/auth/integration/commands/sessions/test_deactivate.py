@@ -1,4 +1,4 @@
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from dishka import AsyncContainer
@@ -9,6 +9,7 @@ from app.auth.commands.sessions.deactivate_session import (
 )
 from app.auth.dtos.user import AuthUserJWTData
 from app.auth.exceptions import NotFoundOrInactiveSessionError
+from app.auth.models.session import DeactivateSessionEvent
 
 
 @pytest.mark.integration
@@ -36,7 +37,7 @@ class TestDeactivateCommand:
         return session, user_jwt_data
 
     async def test_deactivate_session_success(
-        self, handler, get_data
+        self, handler, get_data, db_session, mock_event_bus
     ) -> None:
         session, user_jwt_data = get_data
 
@@ -47,7 +48,11 @@ class TestDeactivateCommand:
             )
         )
 
+        await db_session.refresh(session)
         assert session.is_active is False
+        event = mock_event_bus.one_of_type(DeactivateSessionEvent)
+        assert event.user_id == session.user_id
+        assert event.device_id == str(session.device_id)
 
 
     async def test_deactivate_session_not_permmission(
@@ -81,3 +86,14 @@ class TestDeactivateCommand:
 
         assert session.is_active is False
 
+    async def test_deactivate_missing_session(self, handler, get_data, mock_event_bus) -> None:
+        session, user_jwt_data = get_data
+        mock_event_bus.clear()
+
+        with pytest.raises(NotFoundOrInactiveSessionError):
+            await handler.handle(
+                UserDeactivateSessionCommand(session_id=uuid4(), user_jwt_data=user_jwt_data)
+            )
+
+        assert session.is_active
+        assert mock_event_bus.published_events == []

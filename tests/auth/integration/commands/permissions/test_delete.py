@@ -2,13 +2,14 @@ import pytest
 from dishka import AsyncContainer
 
 from app.auth.commands.permissions.delete import DeletePermissionCommand, DeletePermissionCommandHandler
-from app.auth.exceptions import ProtectedPermissionError
+from app.auth.exceptions import NotFoundPermissionsError, ProtectedPermissionError
+from app.core.services.auth.exceptions import AccessDeniedError
 
 
 @pytest.mark.integration
 @pytest.mark.auth
 @pytest.mark.asyncio
-class TestCreateCommand:
+class TestDeletePermissionCommand:
 
     @pytest.fixture
     async def handler(
@@ -17,7 +18,7 @@ class TestCreateCommand:
     ) -> DeletePermissionCommandHandler:
         return await request_container.get(DeletePermissionCommandHandler)
 
-    async def test_delete_sccess(
+    async def test_delete_success(
         self, handler, get_user_jwt_data,
         permission_repository, create_permissions, permission_blacklist
     ) -> None:
@@ -33,7 +34,7 @@ class TestCreateCommand:
 
         permission = await permission_repository.get_permission_by_name("new:permission")
         assert permission is None
-        assert permission_blacklist.get_permission_invalidation_time("new:permission") is not None
+        assert await permission_blacklist.get_permission_invalidation_time("new:permission") is not None
 
     async def test_delete_protected(
         self, handler, get_user_jwt_data, permission_blacklist,
@@ -49,7 +50,29 @@ class TestCreateCommand:
                 )
             )
 
-        assert permission_blacklist.get_permission_invalidation_time("system:manage_settings") is not None
+        assert await permission_blacklist.get_permission_invalidation_time("system:manage_settings") is None
         permission = await permission_repository.get_permission_by_name("system:manage_settings")
         assert permission is not None
 
+    async def test_delete_without_permission(
+        self, handler, make_user_jwt, create_permissions, permission_repository, permission_blacklist
+    ) -> None:
+        name = "test:delete"
+        await create_permissions({name})
+        actor = make_user_jwt(permissions=[name])
+
+        with pytest.raises(AccessDeniedError):
+            await handler.handle(DeletePermissionCommand(name=name, user_jwt_data=actor))
+
+        assert await permission_repository.get_permission_by_name(name) is not None
+        assert await permission_blacklist.get_permission_invalidation_time(name) is None
+
+    async def test_delete_unknown_permission(self, handler, make_user_jwt, permission_blacklist) -> None:
+        name = "test:unknown"
+        admin = make_user_jwt(role="super_admin", security_level=9)
+
+        with pytest.raises(NotFoundPermissionsError) as error:
+            await handler.handle(DeletePermissionCommand(name=name, user_jwt_data=admin))
+
+        assert error.value.missing == {name}
+        assert await permission_blacklist.get_permission_invalidation_time(name) is None

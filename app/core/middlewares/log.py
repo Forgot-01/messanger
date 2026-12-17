@@ -7,6 +7,11 @@ logger = logging.getLogger(__name__)
 
 
 class LoggingMiddleware:
+    EXCLUDED_PATHS = frozenset({
+        "/health",
+        "/metrics",
+    })
+
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
@@ -15,17 +20,21 @@ class LoggingMiddleware:
             await self.app(scope, receive, send)
             return
 
-        start_time = time.time()
+        start_time = time.perf_counter()
 
         async def send_wrapper(message: Message) -> None:
-            if message["type"] == "http.response.start" and scope["path"] != "/health":
-                processing_time = time.time() - start_time
+            if (
+                message["type"] == "http.response.start" and
+                scope["path"] not in self.EXCLUDED_PATHS
+            ):
+                processing_time = time.perf_counter() - start_time
                 logger.info("request", extra={
                     "method": scope["method"],
                     "path": scope["path"],
                     "status_code": message["status"],
                     "processing_time": processing_time
                 })
+
             await send(message)
 
         await self.app(scope, receive, send_wrapper)

@@ -42,8 +42,17 @@ class PageResult[T]:
 class IRepository[T](ABC):
     session: AsyncSession
 
-    async def find_by_filter(self, model: type[T], filters: BaseFilter) -> PageResult[T]:
-        stmt = model.select_not_deleted() if issubclass(model, SoftDeleteMixin) else select(model)
+    async def find_by_filter(
+        self,
+        model: type[T],
+        filters: BaseFilter,
+        *,
+        include_deleted: bool = False,
+    ) -> PageResult[T]:
+        if issubclass(model, SoftDeleteMixin) and not include_deleted:
+            stmt = model.select_not_deleted()
+        else:
+            stmt = select(model)
 
         loading_options = SQLAlchemyFilterConverter.build_loading_options(model, filters.loading_config)
 
@@ -194,4 +203,3 @@ class CacheRepository:
     async def _get_list_version(self) -> int:
         v = await self.redis.get(self._LIST_VERSION_KEY)
         return int(v) if v else 0
-

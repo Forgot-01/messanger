@@ -66,11 +66,10 @@ class UserRepository(IRepository[User], CacheRepository):
         self.session.add(user)
 
     def apply_relationship_filters(self, stmt: Select, _filters: UserFilter) -> Select:
-
         if _filters.role_names:
-            stmt = stmt.join(User.roles).where(User.roles.contains(_filters.role_names))
+            stmt = stmt.where(*(User.roles.any(Role.name == name) for name in _filters.role_names))
 
         if _filters.permission_names:
-            stmt = stmt.join(User.permissions).where(Permission.name.in_(_filters.permission_names))
+            stmt = stmt.where(User.permissions.any(Permission.name.in_(_filters.permission_names)))
 
         return stmt

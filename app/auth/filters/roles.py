@@ -21,5 +21,3 @@ class RoleFilter(BaseFilter):
             self.add_condition("security_level", FilterOperator.LTE, self.max_security_level)
 
         self.add_relation("permissions")
-
-        self.add_condition("permissions.name", FilterOperator.IN, self.permission_names)

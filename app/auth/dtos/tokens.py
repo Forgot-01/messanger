@@ -39,7 +39,7 @@ class OAuthAccountDTO(BaseModel):
     user_id: int
 
     provider: OAuthProviderEnum
-    provider_user_id: int
+    provider_user_id: str
     provider_email: str
 
     is_active: bool

@@ -1,3 +1,4 @@
+from datetime import timedelta
 from uuid import UUID
 
 import jwt
@@ -5,8 +6,15 @@ import pytest
 from dishka import AsyncContainer
 
 from app.auth.commands.auth.refresh_token import RefreshTokenCommand, RefreshTokenCommandHandler
-from app.auth.exceptions import NotFoundOrInactiveSessionError, TokenInBlacklistError, UserInactiveError
-from app.core.services.auth.exceptions import InvalidTokenError
+from app.auth.exceptions import (
+    NotFoundOrInactiveSessionError,
+    NotFoundUserError,
+    TokenInBlacklistError,
+    UserInactiveError,
+)
+from app.core.services.auth.dto import JwtTokenType
+from app.core.services.auth.exceptions import ExpiredTokenError, InvalidTokenError
+from app.core.utils import now_utc
 
 
 @pytest.mark.integration
@@ -146,3 +154,51 @@ class TestRefreshTokenAuthCommand:
             await handler.handle(
                 RefreshTokenCommand(refresh_token=token_group.refresh_token, ip_address="127.0.0.1")
             )
+
+    async def test_refresh_with_access_token(self, handler, get_user_and_token_group) -> None:
+        _, tokens = await get_user_and_token_group()
+
+        with pytest.raises(InvalidTokenError):
+            await handler.handle(RefreshTokenCommand(refresh_token=tokens.access_token, ip_address="127.0.0.1"))
+
+    async def test_refresh_with_expired_token(
+        self, handler, get_user_and_token_group, auth_jwt_manager
+    ) -> None:
+        _, tokens = await get_user_and_token_group()
+        payload = auth_jwt_manager.decode(tokens.refresh_token)
+        payload["exp"] = (now_utc() - timedelta(seconds=1)).timestamp()
+
+        with pytest.raises(ExpiredTokenError):
+            await handler.handle(RefreshTokenCommand(refresh_token=auth_jwt_manager.encode(payload), ip_address="127.0.0.1"))
+
+    @pytest.mark.parametrize("session_deleted", [False, True], ids=["inactive", "missing"])
+    async def test_refresh_without_active_session(
+        self, handler, get_user_and_token_group, auth_jwt_manager, session_repository, db_session,
+        session_deleted
+    ) -> None:
+        _, tokens = await get_user_and_token_group()
+        token = await auth_jwt_manager.validate_token(tokens.refresh_token, JwtTokenType.REFRESH)
+        session = await session_repository.get_by_id(UUID(token.sid))
+        assert session is not None
+        if session_deleted:
+            await db_session.delete(session)
+        else:
+            session.deactivate()
+        await db_session.commit()
+
+        with pytest.raises(NotFoundOrInactiveSessionError):
+            await handler.handle(RefreshTokenCommand(refresh_token=tokens.refresh_token, ip_address="127.0.0.1"))
+
+    async def test_refresh_none_token(self, handler) -> None:
+        with pytest.raises(InvalidTokenError):
+            await handler.handle(RefreshTokenCommand(refresh_token=None, ip_address="127.0.0.1"))
+
+    async def test_refresh_deleted_user(
+        self, handler, get_user_and_token_group, db_session
+    ) -> None:
+        user, tokens = await get_user_and_token_group()
+        user.soft_delete()
+        await db_session.commit()
+
+        with pytest.raises(NotFoundUserError):
+            await handler.handle(RefreshTokenCommand(refresh_token=tokens.refresh_token, ip_address="127.0.0.1"))

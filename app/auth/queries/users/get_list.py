@@ -33,7 +33,8 @@ class GetListUserQueryHandler(BaseQueryHandler[GetListUserQuery, PageResult[User
     async def _handle(self, user_filter: UserFilter) -> PageResult[UserDTO]:
         pagination_users = await self.user_repository.find_by_filter(
             User,
-            filters=user_filter
+            filters=user_filter,
+            include_deleted=user_filter.is_deleted is True,
         )
 
         return PageResult(

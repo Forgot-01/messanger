@@ -188,3 +188,44 @@ def get_user_jwt_data(
 
     return create
 
+
+@pytest.fixture
+def create_permissions(
+    permission_repository,
+    db_session
+):
+    async def create(
+        names: set[str], user: User | None=None
+    ):
+        for name in names:
+            perm = Permission(name=name)
+            await permission_repository.create(perm)
+
+            if user:
+                user.add_permission(perm)
+
+        await db_session.commit()
+
+    return create
+
+
+@pytest.fixture
+def create_role(role_repository, permission_repository, db_session):
+    async def create(
+        name: str = "test_role",
+        security_level: int = 2,
+        permission_names: set[str] | None = None,
+    ) -> Role:
+        permissions = await permission_repository.get_permissions_by_names(permission_names or set())
+        assert {permission.name for permission in permissions} == (permission_names or set())
+        role = Role(
+            name=name,
+            description="Test role",
+            security_level=security_level,
+            permissions=set(permissions),
+        )
+        await role_repository.create(role)
+        await db_session.commit()
+        return role
+
+    return create

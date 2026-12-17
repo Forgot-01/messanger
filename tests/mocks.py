@@ -2,6 +2,7 @@ from collections.abc import AsyncIterator, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 from app.auth.dtos.tokens import OAuthData, OAuthToken
 from app.auth.services.oauth_providers import OAuthProvider
@@ -187,14 +188,22 @@ class FakeOAuthProvider(OAuthProvider):
     )
     exchange_error: Exception | None = None
     exchanged_codes: list[str] = field(default_factory=list)
+    received_verifiers: list[str] = field(default_factory=list)
 
-    def get_auth_url(self, state: str) -> str:
-        return f"{self.base_auth_url}?client_id={self.client_id}&state={state}"
+    def get_auth_url(self, state: str, code_challenge: str) -> str:
+        params = urlencode({
+            "client_id": self.client_id,
+            "state": state,
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
+        })
+        return f"{self.base_auth_url}?{params}"
 
-    async def exchange_code_for_token(self, code: str) -> OAuthToken:
+    async def exchange_code_for_token(self, code: str, code_verifier: str) -> OAuthToken:
         if self.exchange_error is not None:
             raise self.exchange_error
         self.exchanged_codes.append(code)
+        self.received_verifiers.append(code_verifier)
         return OAuthToken(access_token=f"access-for-{code}", token_type="Bearer")
 
     async def get_user_info(self, access_token: str) -> OAuthData:
