@@ -15,7 +15,6 @@ class EventProvider(Provider):
     def event_idempotency(self, redis: Redis) -> EventIdempotencyGuard:
         return EventIdempotencyGuard(
             redis=redis,
-            ttl_seconds=7 * 24 * 3600
         )
 
     @provide

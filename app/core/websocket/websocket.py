@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -10,7 +11,6 @@ from fastapi import WebSocket
 from starlette.websockets import WebSocketState
 
 from app.core.configs.app import app_config
-from app.core.metrics import WS_CONNECTION_EVICTIONS, EvictionReasonEnum
 from app.core.utils import now_utc
 
 
@@ -29,8 +29,11 @@ class WSConnection:
     send_queue: asyncio.Queue[bytes] = field(
         default_factory=lambda: asyncio.Queue(maxsize=app_config.WS_SEND_QUEUE_SIZE)
     )
+    max_queue_bytes: int = 4 * 1024 * 1024
+    queued_bytes: int = field(default=0, init=False)
+    write_timeout: float = 10.0
+    last_activity: float = field(default_factory=time.monotonic)
     writer_task: asyncio.Task[None] | None = field(default=None)
-    heartbeat_task: asyncio.Task[None] | None = field(default=None)
     closed: bool = field(default=False)
 
     @property
@@ -42,7 +45,6 @@ class WSConnection:
 
     async def start(self) -> None:
         await self._start_writer()
-        await self._start_heartbeat()
 
     async def _start_writer(self) -> None:
         if self.writer_task and not self.writer_task.done():
@@ -52,79 +54,49 @@ class WSConnection:
             self._writer_loop(), name=f"ws:writer:{self.connection_id}"
         )
 
-    async def _start_heartbeat(self) -> None:
-        if self.heartbeat_task and not self.heartbeat_task.done():
-            return
-
-        self.heartbeat_task = asyncio.create_task(
-            self._heartbeat_loop(), name=f"ws:heartbeat:{self.connection_id}"
-        )
-
     async def _writer_loop(self) -> None:
         try:
             while (
                 not self.closed
                 and self.websocket.application_state == WebSocketState.CONNECTED
             ):
+                payload = await self.send_queue.get()
                 try:
-                    payload = await asyncio.wait_for(
-                        self.send_queue.get(), timeout=5.0
-                    )
-                except TimeoutError:
-                    continue
-
-                await self.websocket.send_text(payload.decode())
+                    async with asyncio.timeout(self.write_timeout):
+                        await self.websocket.send_text(payload.decode())
+                finally:
+                    self.queued_bytes -= len(payload)
+                    self.send_queue.task_done()
+        except TimeoutError:
+            await self.close(code=1013, reason="write timeout")
         except asyncio.CancelledError:
             raise
         except Exception:
             if not self.closed:
                 await self.close(code=1011, reason="writer error")
 
-    async def _heartbeat_loop(self) -> None:
-        try:
-            while self.is_active:
-                await asyncio.sleep(app_config.WS_HEARTBEAT_INTERVAL)
-                if self.closed:
-                    return
-
-                idle = (now_utc() - self.last_seen_at).total_seconds()
-
-                if idle > app_config.WS_HEARTBEAT_TIMEOUT:
-                    WS_CONNECTION_EVICTIONS.labels(
-                        gateway_id=self.gateway_id,
-                        reason=EvictionReasonEnum.EVICTION_REASON_HEARTBEAT_TIMEOUT,
-                    ).inc()
-                    await self.close(code=1001, reason="heartbeat timeout")
-                    return
-
-                if not self.try_send(
-                    {
-                        "type": "ws.ping",
-                        "connection_id": self.connection_id,
-                    }
-                ):
-                    return
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            return
-
     def touch(self) -> None:
         self.last_seen_at = now_utc()
+        self.last_activity = time.monotonic()
+
 
     def try_send(self, event: dict[str, Any]) -> bool:
+        return not self.closed and self.try_enqueue(
+            orjson.dumps({**event, "enqueued_at": now_utc().isoformat()})
+        )
 
-        if self.closed:
+    def try_enqueue(self, payload: bytes) -> bool:
+        if self.closed or self.queued_bytes + len(payload) > self.max_queue_bytes:
             return False
-
-        event["enqueued_at"] = now_utc().isoformat()
 
         try:
-            self.send_queue.put_nowait(orjson.dumps(event))
+            self.send_queue.put_nowait(payload)
         except asyncio.QueueFull:
             return False
-        else:
-            return True
+
+        self.queued_bytes += len(payload)
+
+        return True
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         if self.closed:
@@ -133,15 +105,15 @@ class WSConnection:
         self.closed = True
 
         current = asyncio.current_task()
-        for task in (self.writer_task, self.heartbeat_task):
-            if task and task is not current and not task.done():
-                task.cancel()
+        writer = self.writer_task
+        if writer and writer is not current and not writer.done():
+            writer.cancel()
 
         if self.websocket.application_state == WebSocketState.CONNECTED:
-            with contextlib.suppress(RuntimeError, Exception):
-                await self.websocket.close(code=code, reason=reason[:120])
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(2):
+                    await self.websocket.close(code=code, reason=reason[:120])
 
-        for task in (self.writer_task, self.heartbeat_task):
-            if task and task is not current:
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
+        if writer and writer is not current:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await writer

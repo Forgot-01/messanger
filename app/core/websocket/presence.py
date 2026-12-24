@@ -22,7 +22,8 @@ class PresenceService:
         await self.redis.zadd(WebsocketKeys.presence_last_seen_zset(), {str(user_id): ts})
 
     async def refresh(self, user_ids: Iterable[int]) -> None:
-        mapping = {str(user_id): now_utc().timestamp() for user_id in user_ids}
+        timestamp = now_utc().timestamp()
+        mapping = dict.fromkeys(map(str, user_ids), timestamp)
 
         if not mapping:
             return

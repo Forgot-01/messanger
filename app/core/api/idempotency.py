@@ -13,7 +13,7 @@ _LOCK_KEY_TEMPLATE = "idempotency:{scope}:{owner}:{key}:lock"
 @dataclass(slots=True)
 class IdempotencyStore:
     redis: Redis
-    result_ttl: int = 86_400
+    result_ttl: int = 60
     lock_ttl: int = 30
 
     async def run[ResultT: BaseModel](

@@ -10,14 +10,11 @@ from app.chats.config import chat_config
 from app.chats.exceptions import AccessDeniedChatError, AttachmentMediaValidationError
 from app.chats.metrics import ATTACHMENT_PROCESSING_SECONDS
 from app.chats.repositories.attachment import AttachmentRepository
-from app.chats.schemas.ws import AttachmentSuccessPayload, WSEventType
 from app.chats.services.attachment_processor import AttachmentMediaProcessor
 from app.core.commands import BaseCommand, BaseCommandHandler
 from app.core.services.media.exceptions import MediaProbeUnavailableError, MediaTranscodeUnavailableError
 from app.core.services.storage.exceptions import ObjectChangedError, ObjectNotFoundError, StorageError
 from app.core.services.storage.service import StorageService
-from app.core.utils import now_utc
-from app.core.websocket.dtos import DeliveryData, DeliveryDTO
 from app.core.websocket.manager import ConnectionManager
 
 logger = logging.getLogger(__name__)
@@ -187,39 +184,39 @@ class ProccessAttachmentsCommandHandler(BaseCommandHandler[ProccessAttachmentsCo
 
         await self.session.commit()
 
-        try:
-            successful_tokens = [t for t in processed_tokens if t not in failed_tokens]
-            if successful_tokens:
-                await self.connection_manager.send_user_payload(
-                    event=DeliveryDTO(
-                        type=WSEventType.ATTACHMENT_SUCCESS,
-                        channel=command.chat_id,
-                        payload=AttachmentSuccessPayload(
-                            user_id=command.user_id,
-                            chat_id=command.chat_id,
-                            tokens=successful_tokens,
-                        ).model_dump(),
-                        delivery=DeliveryData(
-                            require_subscription=False,
-                            recipients=[command.user_id],
-                        ),
-                        ts=now_utc().isoformat(),
-                    )
-                )
-            unknown_tokens = [t for t in command.upload_tokens if t not in processed_tokens]
-            if unknown_tokens:
-                logger.warning(
-                    "Attachment confirm referenced unknown upload tokens",
-                    extra={
-                        "user_id": command.user_id,
-                        "chat_id": command.chat_id,
-                        "unknown": unknown_tokens,
-                    },
-                )
-            if failed_tokens:
-                logger.warning(
-                    "Attachment processing failed for some tokens",
-                    extra={"user_id": command.user_id, "chat_id": command.chat_id, "failed": failed_tokens},
-                )
-        except Exception:
-            logger.exception("Failed to notify user of upload results")
+        # try:
+        #     successful_tokens = [t for t in processed_tokens if t not in failed_tokens]
+        #     if successful_tokens:
+        #         await self.connection_manager.send_user_payload(
+        #             event=DeliveryDTO(
+        #                 type=WSEventType.ATTACHMENT_SUCCESS,
+        #                 channel=command.chat_id,
+        #                 payload=AttachmentSuccessPayload(
+        #                     user_id=command.user_id,
+        #                     chat_id=command.chat_id,
+        #                     tokens=successful_tokens,
+        #                 ).model_dump(),
+        #                 delivery=DeliveryData(
+        #                     require_subscription=False,
+        #                     recipients=[command.user_id],
+        #                 ),
+        #                 ts=now_utc().isoformat(),
+        #             )
+        #         )
+        #     unknown_tokens = [t for t in command.upload_tokens if t not in processed_tokens]
+        #     if unknown_tokens:
+        #         logger.warning(
+        #             "Attachment confirm referenced unknown upload tokens",
+        #             extra={
+        #                 "user_id": command.user_id,
+        #                 "chat_id": command.chat_id,
+        #                 "unknown": unknown_tokens,
+        #             },
+        #         )
+        #     if failed_tokens:
+        #         logger.warning(
+        #             "Attachment processing failed for some tokens",
+        #             extra={"user_id": command.user_id, "chat_id": command.chat_id, "failed": failed_tokens},
+        #         )
+        # except Exception:
+        #     logger.exception("Failed to notify user of upload results")

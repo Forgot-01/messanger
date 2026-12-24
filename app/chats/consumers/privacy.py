@@ -35,14 +35,10 @@ async def project_profile_privacy(
     if event.event_name != chat_config.PRIVACY_UPDATED_EVENT:
         return
 
-    if not await idempotency_guard.try_acquire(
-        group=chat_config.PRIVACY_PROJECTION_GROUP_ID, event_id=event.event_id
-    ):
-        return
-
     payload = PrivacyUpdatedPayload.model_validate(event.payload)
-    try:
-        await mediator.handle_command(
+    await idempotency_guard.execute(
+        group=chat_config.PRIVACY_PROJECTION_GROUP_ID, event_id=event.event_id,
+        callback=lambda: mediator.handle_command(
             ApplyProfilePrivacyCommand(
                 user_id=payload.user_id,
                 rules=payload.rules,
@@ -53,8 +49,4 @@ async def project_profile_privacy(
                 event_updated_at=event.created_at,
             )
         )
-    except Exception:
-        await idempotency_guard.release(
-            group=chat_config.PRIVACY_PROJECTION_GROUP_ID, event_id=event.event_id
-        )
-        raise
+    )

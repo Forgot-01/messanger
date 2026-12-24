@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import time
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -201,6 +202,36 @@ class ChatDeliveryRouter:
         exclude_user_ids: frozenset[int] = frozenset(),
         expires_at: str | None = None,
     ) -> None:
+        channel = str(ws_event.chat_id)
+        gateways = await self.redis.zrangebyscore(
+            WebsocketKeys.chat_gateways(channel), f"({int(time.time())}", "+inf"
+        )
+
+        if gateways:
+            frame = DeliveryDTO(
+                type=ws_event.type,
+                payload=payload,
+                delivery=DeliveryData(
+                    recipients=[],
+                    require_subscription=True,
+                    local_topic=True,
+                    excluded_users=tuple(sorted(exclude_user_ids)),
+                ),
+                ts=ws_event.ts,
+                channel=channel,
+                expires_at=expires_at,
+            ).model_dump_json()
+
+            pipe = self.redis.pipeline(transaction=False)
+
+            for gateway_id in gateways:
+                key = WebsocketKeys.gateway_stream_key(gateway_id) # type: ignore
+                pipe.xadd(key, {"event": frame}, maxlen=app_config.WS_GATEWAY_STREAM_MAXLEN, approximate=True)
+                pipe.expire(key, app_config.WS_REDIS_CONNECTION_TTL, nx=True)
+
+            await pipe.execute()
+            DELIVERY_ROUTER_STREAM_ENTRIES.labels(strategy=ws_event.fanout_strategy.value).inc(len(gateways))
+
         async for routes_by_gateway in self._iter_active_subscriber_routes(str(ws_event.chat_id)):
             if exclude_user_ids:
                 routes_by_gateway = {
@@ -393,7 +424,7 @@ class ChatDeliveryRouter:
                     type=ws_event.type,
                     payload=payload,
                     delivery=DeliveryData(
-                        require_subscription=require_subscription, recipients=user_chunk
+                        require_subscription=require_subscription, recipients=user_chunk, excluded_users=()
                     ),
                     ts=ws_event.ts,
                     channel=str(ws_event.chat_id),
@@ -405,6 +436,7 @@ class ChatDeliveryRouter:
                     maxlen=app_config.WS_GATEWAY_STREAM_MAXLEN,
                     approximate=True,
                 )
+                pipe.expire(stream_key, app_config.WS_REDIS_CONNECTION_TTL, nx=True)
                 enqueued += 1
 
         if not enqueued:

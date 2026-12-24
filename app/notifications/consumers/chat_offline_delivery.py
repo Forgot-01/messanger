@@ -33,13 +33,9 @@ async def handle_chat_offline_delivery(
     queue_service: FromDishka[QueueService],
     idempotency_guard: FromDishka[EventIdempotencyGuard],
 ) -> None:
-    if not await idempotency_guard.try_acquire(
-        group=notification_config.OFFLINE_PUSH_GROUP_ID, event_id=event.event_id
-    ):
-        return
-
-    try:
-        await queue_service.push(
+    await idempotency_guard.execute(
+        group=notification_config.OFFLINE_PUSH_GROUP_ID, event_id=event.event_id,
+        callback=lambda: queue_service.push(
             PushOfflineRecipientsTask,
             data={
                 "chat_id": str(event.chat_id),
@@ -48,10 +44,5 @@ async def handle_chat_offline_delivery(
                 "offline_user_ids": event.offline_user_ids,
             },
         )
-    except Exception:
-        await idempotency_guard.release(
-            group=notification_config.OFFLINE_PUSH_GROUP_ID, event_id=event.event_id
-        )
-        raise
-
+    )
 

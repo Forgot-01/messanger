@@ -2,10 +2,13 @@ import asyncio
 import contextlib
 import logging
 import os
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import batched
 from typing import Any
+from uuid import uuid4
 
 import orjson
 from redis.asyncio import Redis
@@ -36,7 +39,7 @@ _CLAIM_START_ID = "0-0"
 
 def default_gateway_id() -> str:
     host = os.getenv("GATEWAY_ID") or os.getenv("HOSTNAME") or "local-gateway"
-    return f"{host}-{os.getpid()}"
+    return f"{host}-{os.getpid()}-{uuid4().hex[:12]}"
 
 
 
@@ -47,6 +50,11 @@ class ConnectionManager:
     gateway_id: str = field(default_factory=default_gateway_id)
     connections_by_id: dict[str, WSConnection] = field(default_factory=dict)
     connections_by_user: dict[int, set[str]] = field(default_factory=lambda: defaultdict(set))
+    connections_by_chat: dict[str, set[str]] = field(default_factory=dict)
+    _subscription_count: int = 0
+    _heartbeat_slots: list[set[str]] = field(
+        default_factory=lambda: [set() for _ in range(max(1, app_config.WS_HEARTBEAT_INTERVAL))]
+    )
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _shutdown_event: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -65,6 +73,7 @@ class ConnectionManager:
     async def startup(self) -> None:
         self._shutdown_event.clear()
         tasks = [
+            asyncio.create_task(self._heartbeat_loop(), name=f"ws:heartbeat:{self.gateway_id}"),
             asyncio.create_task(self._refresh_routes_loop(), name=f"ws:routes:{self.gateway_id}"),
             asyncio.create_task(self._consume_gateway_stream_loop(), name=f"ws:stream:{self.gateway_id}"),
             asyncio.create_task(self._claim_pending_loop(), name=f"ws:claim:{self.gateway_id}"),
@@ -85,11 +94,13 @@ class ConnectionManager:
         async with self._lock:
             conns = list(self.connections_by_id.values())
 
-        for conn in conns:
+        for batch in batched(conns, 32, strict=False):
             WS_CONNECTION_EVICTIONS.labels(
                 gateway_id=self.gateway_id, reason=EvictionReasonEnum.EVICTION_REASON_SHUTDOWN
-            ).inc()
-            await self.unregister(conn, close_code=1001, close_reason="server shutdown")
+            ).inc(len(batch))
+            await asyncio.gather(*(
+                self.unregister(conn, close_code=1001, close_reason="server shutdown") for conn in batch
+            ), return_exceptions=True)
 
         gateway_connections = await self.redis.smembers(
             WebsocketKeys.gateway_route_key(self.gateway_id)
@@ -110,6 +121,7 @@ class ConnectionManager:
         stale_to_close: list[WSConnection] = []
         async with self._lock:
             self.connections_by_id[conn.connection_id] = conn
+            self._heartbeat_slot(conn.connection_id).add(conn.connection_id)
             user_conns = self.connections_by_user[conn.user_id]
             user_conns.add(conn.connection_id)
             is_first_local_connection = len(user_conns) == 1
@@ -157,7 +169,9 @@ class ConnectionManager:
         close_reason: str = "",
     ) -> None:
         async with self._lock:
-            self.connections_by_id.pop(conn.connection_id, None)
+            if self.connections_by_id.pop(conn.connection_id, None) is None:
+                return
+            self._heartbeat_slot(conn.connection_id).discard(conn.connection_id)
             user_conns = self.connections_by_user.get(conn.user_id)
             if user_conns is not None:
                 user_conns.discard(conn.connection_id)
@@ -169,120 +183,155 @@ class ConnectionManager:
                 self._unsubscribe_channel_in_memory(conn, channel)
 
         route_value = f"{self.gateway_id}:{conn.connection_id}"
-        sub_route = WebsocketKeys.active_subscription_route(conn.user_id, self.gateway_id, conn.connection_id)
-
         pipe = self.redis.pipeline(transaction=False)
         pipe.srem(WebsocketKeys.user_route_key(conn.user_id), route_value)
         pipe.srem(WebsocketKeys.gateway_route_key(self.gateway_id), conn.connection_id)
         pipe.delete(WebsocketKeys.connection_key(conn.connection_id))
-        for channel in subscribed_channels:
-            pipe.srem(WebsocketKeys.active_subscription_key(channel), sub_route)
-            pipe.delete(WebsocketKeys.connection_subscription_key(conn.connection_id, channel))
+        try:
+            await pipe.execute()
+        finally:
+            self._export_state_metrics()
+            await conn.close(code=close_code, reason=close_reason)
 
-        pipe.scard(WebsocketKeys.user_route_key(conn.user_id))
-        results = await pipe.execute()
+    def _heartbeat_slot(self, cid: str) -> set[str]:
+        return self._heartbeat_slots[hash(cid) % len(self._heartbeat_slots)]
 
-        remaining_routes = self._as_int(results[-1] if results else 0)
+    async def _heartbeat_loop(self) -> None:
+        slot = 0
+        while not self._shutdown_event.is_set():
+            await asyncio.sleep(1)
+            try:
+                await self._ping_slot(self._heartbeat_slots[slot])
+            except Exception:
+                logger.exception("Gateway heartbeat failed")
+            slot = (slot + 1) % len(self._heartbeat_slots)
 
-        await conn.close(code=close_code, reason=close_reason)
+    async def _ping_slot(self, slot: set[str]) -> None:
+        now = time.monotonic()
+        for batch in batched(tuple(slot), 512, strict=False):
+            failed = []
+            for cid in batch:
+                conn = self.connections_by_id.get(cid)
+                if conn is None:
+                    continue
+                idle = now - conn.last_activity
+                if conn.closed or idle > app_config.WS_HEARTBEAT_TIMEOUT:
+                    if not conn.closed:
+                        WS_CONNECTION_EVICTIONS.labels(
+                            gateway_id=self.gateway_id, reason=EvictionReasonEnum.EVICTION_REASON_HEARTBEAT_TIMEOUT
+                        ).inc()
+                    failed.append((conn, 1001, "heartbeat timeout"))
+                elif not conn.try_send({"type": "ws.ping", "connection_id": cid}):
+                    failed.append((conn, 1013, "heartbeat queue full"))
+            for group in batched(failed, 16, strict=False):
+                await asyncio.gather(*(
+                    self.unregister(conn, close_code=code, close_reason=reason)
+                    for conn, code, reason in group
+                ))
+            await asyncio.sleep(0)
 
-        self._export_state_metrics()
-        logger.debug(
-            "WebSocket unregistered",
-            extra={
-                "connection_id": conn.connection_id,
-                "user_id": conn.user_id,
-                "subscriptions": len(subscribed_channels),
-                "remaining_routes": remaining_routes,
-            },
-        )
+    def _renew_topic(self, pipe: Any, channel: str) -> None:
+        key = WebsocketKeys.chat_gateways(channel)
+        ttl = app_config.WS_ACTIVE_SUBSCRIPTION_TTL
+        now = int(time.time())
+        pipe.zremrangebyscore(key, "-inf", now)
+        pipe.zadd(key, {self.gateway_id: now + ttl})
+        pipe.expire(key, ttl)
 
     async def subscribe_channel(self, conn: WSConnection, channel: str) -> None:
-        async with self._lock:
+        # Publish the lease before acknowledging the subscription. Concurrent
+        # first subscribers may both renew it; ZADD is idempotent.
+        if channel not in self.connections_by_chat:
+            pipe = self.redis.pipeline(transaction=False)
+            self._renew_topic(pipe, channel)
+            await pipe.execute()
+        if conn.closed or self.connections_by_id.get(conn.connection_id) is not conn:
+            return
+        if channel not in conn.subscriptions:
+            self.connections_by_chat.setdefault(channel, set()).add(conn.connection_id)
             conn.subscriptions.add(channel)
-
-        route = WebsocketKeys.active_subscription_route(conn.user_id, self.gateway_id, conn.connection_id)
-        pipe = self.redis.pipeline(transaction=False)
-        pipe.sadd(WebsocketKeys.active_subscription_key(channel), route)
-        pipe.expire(WebsocketKeys.active_subscription_key(channel), app_config.WS_ACTIVE_SUBSCRIPTION_TTL)
-        pipe.set(
-            WebsocketKeys.connection_subscription_key(conn.connection_id, channel),
-            route,
-            ex=app_config.WS_ACTIVE_SUBSCRIPTION_TTL,
-        )
-        await pipe.execute()
-        self._export_state_metrics()
+            self._subscription_count += 1
+            self._export_state_metrics()
 
     async def unsubscribe_channel(self, conn: WSConnection, channel: str) -> None:
-        async with self._lock:
-            self._unsubscribe_channel_in_memory(conn, channel)
-
-        route = WebsocketKeys.active_subscription_route(conn.user_id, self.gateway_id, conn.connection_id)
-        pipe = self.redis.pipeline(transaction=False)
-        pipe.srem(WebsocketKeys.active_subscription_key(channel), route)
-        pipe.delete(WebsocketKeys.connection_subscription_key(conn.connection_id, channel))
-        await pipe.execute()
+        # Let the last gateway lease expire: a delayed ZREM must never undo
+        # a concurrent re-subscription. Delivery always checks local membership.
+        self._unsubscribe_channel_in_memory(conn, channel)
         self._export_state_metrics()
 
-    async def send_to_users_local(
-        self,
-        event: DeliveryDTO,
-    ) -> None:
-        async with self._lock:
-            conns = [
-                conn
-                for uid in event.delivery.recipients
-                for conn_id in tuple(self.connections_by_user.get(uid, ()))
-                if (conn := self.connections_by_id.get(conn_id)) is not None
-                and (not event.delivery.require_subscription or event.channel in conn.subscriptions)
-            ]
-
-        await self._send_to_connections(conns, event)
-
-    async def _send_to_connections(self, conns: list[WSConnection], event: DeliveryDTO) -> None:
-        if not conns:
-            return
-
-        for start in range(0, len(conns), _LOCAL_SEND_BATCH_SIZE):
-            batch = conns[start:start + _LOCAL_SEND_BATCH_SIZE]
-            await asyncio.gather(
-                *(self._send_or_unregister(conn, event) for conn in batch),
-                return_exceptions=False,
+    async def send_to_users_local(self, event: DeliveryDTO) -> None:
+        delivery = event.delivery
+        if delivery.local_topic:
+            if not delivery.require_subscription:
+                raise ValueError("Topic delivery requires a subscription")
+            ids = tuple(self.connections_by_chat.get(event.channel, ()))
+        else:
+            ids = tuple(
+                cid for uid in set(delivery.recipients)
+                for cid in self.connections_by_user.get(uid, ())
             )
-
-    async def _send_or_unregister(self, conn: WSConnection, event: DeliveryDTO) -> None:
-        if conn.try_send({
-            "type": event.type,
-            "channel": event.channel,
-            "payload": event.payload,
-            "ts": event.ts
-        }):
-            self._observe_delivery_latency(event)
+        if not ids:
             return
+        excluded = set(delivery.excluded_users)
 
-        WS_CONNECTION_EVICTIONS.labels(
-            gateway_id=self.gateway_id, reason=EvictionReasonEnum.EVICTION_REASON_SLOW_CONSUMER
-        ).inc()
-        logger.warning(
-            "Dropping slow WebSocket consumer",
-            extra={"connection_id": conn.connection_id, "user_id": conn.user_id},
-        )
-        asyncio.create_task(
-            self.unregister(conn, close_code=1013, close_reason="slow consumer"),
-            name=f"ws:drop:{conn.connection_id}",
+        frame = orjson.dumps(
+            {
+                "type": event.type, "channel": event.channel,
+                "payload": event.payload, "ts": event.ts, "enqueued_at": now_utc().isoformat()
+            }
         )
 
-    def _observe_delivery_latency(self, event: DeliveryDTO) -> None:
-        event_ts = datetime.fromisoformat(event.ts)
+        delta = event.payload.get("event") or {}
+        name = event.payload.get("event_name")
+        revoke = name in ("chats.member.left", "chats.member.kicked") or (
+            name == "chats.member.banned" and delta.get("ban")
+        )
+        for batch in batched(ids, _LOCAL_SEND_BATCH_SIZE, strict=False):
+            failed = []
+            sent = 0
+            for cid in batch:
+                conn = self.connections_by_id.get(cid)
+                if conn is None or conn.closed or conn.user_id in excluded:
+                    continue
+                if delivery.require_subscription and event.channel not in conn.subscriptions:
+                    continue
+                if name == "chats.chat.deleted" or (revoke and delta.get("target_user_id") == conn.user_id):
+                    self._unsubscribe_channel_in_memory(conn, event.channel)
+                    self._export_state_metrics()
+                if conn.try_enqueue(frame):
+                    sent += 1
+                else:
+                    failed.append(conn)
+            if sent:
+                self._observe_delivery_latency(event, sent)
+            for group in batched(failed, 16, strict=False):
+                WS_CONNECTION_EVICTIONS.labels(
+                    gateway_id=self.gateway_id, reason=EvictionReasonEnum.EVICTION_REASON_SLOW_CONSUMER
+                ).inc(len(group))
+                await asyncio.gather(*(
+                    self.unregister(conn, close_code=1013, close_reason="slow consumer") for conn in group
+                ))
+            if len(ids) > _LOCAL_SEND_BATCH_SIZE:
+                await asyncio.sleep(0)
 
-        latency = (now_utc() - event_ts).total_seconds()
+    def _observe_delivery_latency(self, event: DeliveryDTO, sent: int) -> None:
+        try:
+            latency = (now_utc() - datetime.fromisoformat(event.ts)).total_seconds()
+        except (ValueError, TypeError):
+            return
         if latency < 0:
             return
-        WS_DELIVERY_LATENCY.labels(gateway_id=self.gateway_id).observe(latency)
+        histogram = WS_DELIVERY_LATENCY.labels(gateway_id=self.gateway_id)
+        for _ in range(sent):
+            histogram.observe(latency)
 
     async def set_route_users(self, conn: WSConnection) -> None:
-        route_value = f"{self.gateway_id}:{conn.connection_id}"
         pipe = self.redis.pipeline(transaction=False)
+        self._stage_route(pipe, conn)
+        await pipe.execute()
+
+    def _stage_route(self, pipe: Any, conn: WSConnection) -> None:
+        route_value = f"{self.gateway_id}:{conn.connection_id}"
         pipe.sadd(WebsocketKeys.user_route_key(conn.user_id), route_value)
         pipe.expire(WebsocketKeys.user_route_key(conn.user_id), app_config.WS_REDIS_CONNECTION_TTL)
         pipe.sadd(WebsocketKeys.gateway_route_key(self.gateway_id), conn.connection_id)
@@ -299,51 +348,44 @@ class ConnectionManager:
             ),
             ex=app_config.WS_REDIS_CONNECTION_TTL,
         )
-        await pipe.execute()
+
+    async def _refresh_routes(self) -> None:
+        await self.redis.expire(self.stream_key, app_config.WS_REDIS_CONNECTION_TTL)
+        conns = list(self.connections_by_id.values())
+        for batch in batched(conns, 100, strict=False):
+            pipe = self.redis.pipeline(transaction=False)
+            for conn in batch:
+                if not conn.closed:
+                    self._stage_route(pipe, conn)
+            await pipe.execute()
+            for conn in batch:
+                if conn.closed:
+                    await self.unregister(conn)
+
+        for channels in batched(tuple(self.connections_by_chat), 100, strict=False):
+            pipe = self.redis.pipeline(transaction=False)
+            for channel in channels:
+                if channel in self.connections_by_chat:
+                    self._renew_topic(pipe, channel)
+            await pipe.execute()
+        for users in batched(conns, 1000, strict=False):
+            await self._refresh_presence(list(users))
 
     async def _refresh_routes_loop(self) -> None:
-        interval = max(5, min(30, app_config.WS_REDIS_CONNECTION_TTL // 2))
+        interval = max(1, min(30, app_config.WS_REDIS_CONNECTION_TTL // 2, app_config.WS_ACTIVE_SUBSCRIPTION_TTL // 2))
         tick = 0
+        delay = interval
         while not self._shutdown_event.is_set():
             try:
-                await asyncio.wait_for(self._shutdown_event.wait(), timeout=float(interval))
+                await asyncio.wait_for(self._shutdown_event.wait(), timeout=float(delay))
                 break
             except TimeoutError:
                 pass
 
+            started = time.monotonic()
             tick += 1
             try:
-                await self.redis.expire(self.stream_key, app_config.WS_REDIS_CONNECTION_TTL)
-
-                async with self._lock:
-                    conns = list(self.connections_by_id.values())
-                    subs_snapshot = {conn.connection_id: set(conn.subscriptions) for conn in conns}
-
-                for conn in conns:
-                    if conn.closed:
-                        await self.unregister(conn)
-                        continue
-
-                    await self.set_route_users(conn)
-
-                    subscriptions = subs_snapshot.get(conn.connection_id, set())
-                    if subscriptions:
-                        route = WebsocketKeys.active_subscription_route(conn.user_id, self.gateway_id, conn.connection_id)
-                        pipe = self.redis.pipeline(transaction=False)
-                        for channel in subscriptions:
-                            pipe.sadd(WebsocketKeys.active_subscription_key(channel), route)
-                            pipe.expire(
-                                WebsocketKeys.active_subscription_key(channel),
-                                app_config.WS_ACTIVE_SUBSCRIPTION_TTL
-                            )
-                            pipe.set(
-                                WebsocketKeys.connection_subscription_key(conn.connection_id, channel),
-                                route,
-                                ex=app_config.WS_ACTIVE_SUBSCRIPTION_TTL,
-                            )
-                        await pipe.execute()
-
-                await self._refresh_presence(conns)
+                await self._refresh_routes()
                 if tick % app_config.WS_PRESENCE_CLEANUP_EVERY_TICKS == 0:
                     await self.presence_service.cleanup_stale()
 
@@ -352,6 +394,7 @@ class ConnectionManager:
                 raise
             except Exception:
                 logger.exception("WebSocket route refresh failed")
+            delay = max(1.0, interval - (time.monotonic() - started))
 
     async def _refresh_presence(self, conns: list[WSConnection]) -> None:
         user_ids = {conn.user_id for conn in conns if not conn.closed}
@@ -373,8 +416,6 @@ class ConnectionManager:
 
     async def _consume_gateway_stream_loop(self) -> None:
         consecutive_errors = 0
-        await self._ensure_stream_group()
-
         with contextlib.suppress(Exception):
             await self._claim_pending_entries()
 
@@ -401,7 +442,10 @@ class ConnectionManager:
 
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
+                if isinstance(exc, ResponseError) and "NOGROUP" in str(exc):
+                    with contextlib.suppress(Exception):
+                        await self._ensure_stream_group()
                 consecutive_errors += 1
                 backoff = min(consecutive_errors * 0.5, 10.0)
                 logger.exception(
@@ -448,7 +492,7 @@ class ConnectionManager:
                 await self._process_entries(list(entries))
 
             cursor = _decode(next_cursor)
-            if not cursor or cursor == _CLAIM_START_ID or not entries:
+            if not cursor or cursor == _CLAIM_START_ID:
                 break
 
         if claimed_total:
@@ -462,24 +506,21 @@ class ConnectionManager:
         if not entries:
             return
 
-        results = await asyncio.gather(
-            *(self._process_gateway_stream_entry(message_id, fields) for message_id, fields in entries),
-            return_exceptions=True,
-        )
-
-        ack_ids: list[Any] = []
-        for (message_id, _fields), result in zip(entries, results, strict=True):
-            if isinstance(result, BaseException):
-                logger.error(
-                    "Failed to process websocket gateway stream message",
-                    exc_info=result,
-                    extra={"stream_id": message_id},
-                )
-                continue
-            ack_ids.append(message_id)
+        ack_ids = []
+        # Process in stream order, including membership revocations.
+        for message_id, fields in entries:
+            try:
+                await self._process_gateway_stream_entry(message_id, fields)
+            except Exception:
+                logger.exception("Gateway delivery failed", extra={"stream_id": message_id})
+            else:
+                ack_ids.append(message_id)
 
         if ack_ids:
-            await self.redis.xack(self.stream_key, self.stream_group, *ack_ids)
+            pipe = self.redis.pipeline(transaction=True)
+            pipe.xack(self.stream_key, self.stream_group, *ack_ids)
+            pipe.xdel(self.stream_key, *ack_ids)
+            await pipe.execute()
 
     async def _stream_metrics_loop(self) -> None:
         interval = float(app_config.WS_GATEWAY_STREAM_METRICS_INTERVAL)
@@ -531,32 +572,35 @@ class ConnectionManager:
             return
 
         pipe = self.redis.pipeline(transaction=False)
+        frame = event.model_dump_json()
         for gateway_id in gateways:
             pipe.xadd(
                 WebsocketKeys.gateway_stream_key(gateway_id),
                 fields={
-                    "event": event.model_dump_json(),
+                    "event": frame,
                 },
                 maxlen=app_config.WS_GATEWAY_STREAM_MAXLEN,
                 approximate=True,
             )
+            pipe.expire(WebsocketKeys.gateway_stream_key(gateway_id), app_config.WS_REDIS_CONNECTION_TTL, nx=True)
         await pipe.execute()
 
     def _export_state_metrics(self) -> None:
         WS_ACTIVE_CONNECTIONS.labels(gateway_id=self.gateway_id).set(len(self.connections_by_id))
         WS_ACTIVE_SUBSCRIPTIONS.labels(gateway_id=self.gateway_id).set(
-            sum(len(conn.subscriptions) for conn in self.connections_by_id.values())
+            self._subscription_count
         )
 
-    @staticmethod
-    def _as_int(value: Any) -> int:
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return 0
-
     def _unsubscribe_channel_in_memory(self, conn: WSConnection, channel: str) -> None:
-        conn.subscriptions.discard(channel)
+        if channel not in conn.subscriptions:
+            return
+        conn.subscriptions.remove(channel)
+        members = self.connections_by_chat.get(channel)
+        if members is not None:
+            members.discard(conn.connection_id)
+            self._subscription_count -= 1
+            if not members:
+                del self.connections_by_chat[channel]
 
 
 def _decode(value: Any) -> str:

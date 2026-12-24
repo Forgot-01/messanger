@@ -32,3 +32,7 @@ class WebsocketKeys:
     @staticmethod
     def active_subscription_route(user_id: int, gateway_id: str, connection_id: str) -> str:
         return f"{int(user_id)}:{gateway_id}:{connection_id}"
+
+    @staticmethod
+    def chat_gateways(channel: str) -> str:
+        return f"ws:v2:chat:{channel}:gateways"

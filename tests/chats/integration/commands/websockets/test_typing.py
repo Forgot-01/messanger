@@ -68,7 +68,9 @@ class TestTypingCommand:
         frame = frames[0]
         assert frame["type"] == "typing_start"
         assert frame["channel"] == str(direct_chat.id)
-        assert frame["delivery"] == {"require_subscription": False, "recipients": [2]}
+        assert frame["delivery"]["require_subscription"] == False
+        assert frame["delivery"]["recipients"] == [2]
+
         assert frame["payload"]["event_name"] == "typing_start"
         assert frame["payload"]["event"] == {
             "user_id": 1,
@@ -187,7 +189,8 @@ class TestTypingCommand:
         await handler.handle(TypingCommand(conn=make_connection(user_id=1), chat_id=chat.id))
 
         (frame,) = await delivered_frames()
-        assert frame["delivery"] == {"require_subscription": True, "recipients": [2]}
+        assert frame["delivery"]["require_subscription"] == True
+        assert frame["delivery"]["recipients"] == [2]
 
     async def test_outsider_gets_one_error_and_no_further_queries(
         self,

@@ -73,7 +73,6 @@ class TestPrivacyProjectionConsumer:
         assert projection is not None
         assert projection.visibility(PrivacyRule.PHOTO) is PrivacyVisibility.CONTACTS
         assert projection.visibility(PrivacyRule.CALLS) is PrivacyVisibility.NOBODY
-        # Не присланные оси считаются открытыми
         assert projection.visibility(PrivacyRule.MESSAGES) is PrivacyVisibility.EVERYBODY
 
     async def test_exceptions_are_replaced_by_the_snapshot(

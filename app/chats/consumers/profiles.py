@@ -39,13 +39,9 @@ async def route_profile_delivery_event(
     mediator: FromDishka[BaseMediator],
     idempotency_guard: FromDishka[EventIdempotencyGuard],
 ) -> None:
-    if not await idempotency_guard.try_acquire(
-        group=chat_config.PROFILE_PROJECTION_GROUP_ID, event_id=event.event_id
-    ):
-        return
-
-    try:
-        await mediator.handle_command(
+    await idempotency_guard.execute(
+        group=chat_config.PROFILE_PROJECTION_GROUP_ID, event_id=event.event_id,
+        callback=lambda: mediator.handle_command(
             UpsertProfileProjectionCommand(
                 user_id=event.payload.user_id,
                 username=event.payload.username,
@@ -55,12 +51,7 @@ async def route_profile_delivery_event(
                 event_updated_at=event.created_at
             )
         )
-    except Exception:
-        await idempotency_guard.release(
-            group=chat_config.PROFILE_PROJECTION_GROUP_ID,
-            event_id=event.event_id
-        )
-        raise
+    )
 
 @subscriber
 async def pass_(

@@ -85,7 +85,7 @@ class ContactsImportTask(BaseTask):
                 type=ContactWSEventType.IMPORT_COMPLETED,
                 channel=str(owner_id),
                 payload=payload.model_dump(),
-                delivery=DeliveryData(require_subscription=False, recipients=[owner_id]),
+                delivery=DeliveryData(require_subscription=False, recipients=[owner_id], excluded_users=()),
                 ts=now_utc().isoformat(),
             )
         )

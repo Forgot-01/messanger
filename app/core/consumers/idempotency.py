@@ -9,7 +9,7 @@ _PROCESSED_KEY_TEMPLATE = "consumers:processed:{group}:{event_id}"
 @dataclass(slots=True)
 class EventIdempotencyGuard:
     redis: Redis
-    ttl_seconds: int = 7 * 24 * 3600
+    ttl_seconds: int = 300
 
     async def try_acquire(self, group: str, event_id: UUID) -> bool:
         key = _PROCESSED_KEY_TEMPLATE.format(group=group, event_id=event_id)

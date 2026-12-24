@@ -88,6 +88,7 @@ async def websocket_gateway(
             gateway_id=manager.gateway_id,
         )
 
+    try:
         await manager.register(conn)
         conn.try_send(
             {
@@ -114,7 +115,6 @@ async def websocket_gateway(
                     )
                 )
 
-    try:
         while True:
             try:
                 payload = await get_json_user(websocket)
