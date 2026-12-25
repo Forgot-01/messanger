@@ -15,5 +15,3 @@ class HashService:
         return await asyncio.to_thread(
             self.pwd_context.verify, plain_password, hashed_password
         )
-
-

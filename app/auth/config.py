@@ -2,7 +2,7 @@ from app.core.configs.base import BaseConfig
 
 
 class AuthConfig(BaseConfig):
-    USER_IS_ACTIVE: bool = False
+    USER_IS_ACTIVE: bool = True
 
     EMAIL_RESET_TOKEN_EXPIRE_MINUTES: int = 15
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 5
